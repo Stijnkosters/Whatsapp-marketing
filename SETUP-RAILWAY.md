@@ -64,7 +64,15 @@ Deploy gaat automatisch bij elke push naar GitHub.
 Belangrijk: in Meta maak je **één template-naam** aan en voegt daar **taalversies** aan toe
 (WhatsApp Manager → Message Templates → Create Template → daarna per taal "Add language").
 
-**Template `checkout_reminder_1`** — categorie Utility:
+> **Beide templates indienen als categorie Marketing.** Meta rekent een
+> "kom terug naar je winkelwagen"-bericht tot Marketing, niet tot Utility —
+> Utility is voor follow-ups op iets wat de klant al gedaan heeft (bestelling
+> geplaatst, verzonden). Dien je hem toch als Utility in, dan hercategoriseert
+> Meta hem zelf, en een patroon van verkeerd gelabelde templates verlaagt je
+> account-kwaliteit, wat je verzendlimiet dichtknijpt. Je bespaart er dus niks
+> mee. Marketing-berichten kosten per stuk (~€0,05-0,10) en vereisen opt-in.
+
+**Template `checkout_reminder_1`** — categorie **Marketing**:
 
 | Taal | Body |
 |---|---|
@@ -73,7 +81,7 @@ Belangrijk: in Meta maak je **één template-naam** aan en voegt daar **taalvers
 | Pools (pl) | `Cześć {{1}}, Twoje zamówienie w Drivemax wciąż na Ciebie czeka. Dokończ je tutaj: {{2}}` |
 | Engels (en_GB) | `Hi {{1}}, your Drivemax order is still waiting for you. Complete it here: {{2}}` |
 
-**Template `checkout_reminder_2`** — categorie Marketing:
+**Template `checkout_reminder_2`** — categorie **Marketing**:
 
 | Taal | Body |
 |---|---|
