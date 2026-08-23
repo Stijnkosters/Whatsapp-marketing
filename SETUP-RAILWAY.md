@@ -76,20 +76,28 @@ Belangrijk: in Meta maak je **één template-naam** aan en voegt daar **taalvers
 
 | Taal | Body |
 |---|---|
-| Nederlands (nl) | `Hoi {{1}}, je bestelling bij Drivemax staat nog voor je klaar. Rond hem hier af: {{2}}` |
-| Duits (de) | `Hallo {{1}}, deine Bestellung bei Drivemax wartet noch auf dich. Hier kannst du sie abschließen: {{2}}` |
-| Pools (pl) | `Cześć {{1}}, Twoje zamówienie w Drivemax wciąż na Ciebie czeka. Dokończ je tutaj: {{2}}` |
-| Engels (en_GB) | `Hi {{1}}, your Drivemax order is still waiting for you. Complete it here: {{2}}` |
+| Nederlands (nl) | `Hoi {{1}}, je bestelling bij Drivemax staat nog voor je klaar. Rond hem hier af: {{2}} Vragen? Stuur gerust een bericht terug.` |
+| Duits (de) | `Hallo {{1}}, deine Bestellung bei Drivemax wartet noch auf dich. Hier kannst du sie abschließen: {{2}} Fragen? Antworte einfach auf diese Nachricht.` |
+| Pools (pl) | `Cześć {{1}}, Twoje zamówienie w Drivemax wciąż na Ciebie czeka. Dokończ je tutaj: {{2}} Masz pytania? Odpisz na tę wiadomość.` |
+| Engels (en_GB) | `Hi {{1}}, your Drivemax order is still waiting for you. Complete it here: {{2}} Any questions? Just reply to this message.` |
 
 **Template `checkout_reminder_2`** — categorie **Marketing**:
 
 | Taal | Body |
 |---|---|
-| Nederlands (nl) | `Hoi {{1}}, je winkelwagen bij Drivemax staat nog steeds klaar. Met code {{2}} krijg je 5% extra korting. Rond je bestelling hier af: {{3}}` |
-| Duits (de) | `Hallo {{1}}, dein Warenkorb bei Drivemax ist noch da. Mit dem Code {{2}} erhältst du 5% Extra-Rabatt. Schließe deine Bestellung hier ab: {{3}}` |
-| Pools (pl) | `Cześć {{1}}, Twój koszyk w Drivemax wciąż czeka. Z kodem {{2}} otrzymasz dodatkowe 5% rabatu. Dokończ zamówienie tutaj: {{3}}` |
-| Engels (en_GB) | `Hi {{1}}, your Drivemax cart is still there. Use code {{2}} for an extra 5% off. Complete your order here: {{3}}` |
+| Nederlands (nl) | `Hoi {{1}}, je winkelwagen bij Drivemax staat nog steeds klaar. Met code {{2}} krijg je 5% extra korting. Rond je bestelling hier af: {{3}} De code is nog een paar dagen geldig.` |
+| Duits (de) | `Hallo {{1}}, dein Warenkorb bei Drivemax ist noch da. Mit dem Code {{2}} erhältst du 5% Extra-Rabatt. Schließe deine Bestellung hier ab: {{3}} Der Code gilt noch einige Tage.` |
+| Pools (pl) | `Cześć {{1}}, Twój koszyk w Drivemax wciąż czeka. Z kodem {{2}} otrzymasz dodatkowe 5% rabatu. Dokończ zamówienie tutaj: {{3}} Kod jest ważny jeszcze przez kilka dni.` |
+| Engels (en_GB) | `Hi {{1}}, your Drivemax cart is still there. Use code {{2}} for an extra 5% off. Complete your order here: {{3}} The code is valid for a few more days.` |
 
+> **Waarom er tekst achter de URL staat:** Meta keurt templates af die beginnen of
+> eindigen op een variabele ("dangling parameter"). De zin achter `{{2}}` / `{{3}}`
+> is er puur om die afkeuring te voorkomen. Haal hem er niet uit.
+>
+> **Voorbeeldwaarden:** Meta vraagt bij indiening een voorbeeld per variabele.
+> Gebruik bv. `Jan`, `TERUG5` en een echte checkout-URL. Zonder ingevulde
+> voorbeelden kun je niet indienen.
+>
 > Tips: geen emoji's/ALL CAPS (afkeurrisico). Elke taalversie wordt apart beoordeeld.
 > Kortingscode moet in Shopify bestaan (Discounts → maak bv. `TERUG5`, 5%).
 
