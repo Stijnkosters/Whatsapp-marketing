@@ -5,11 +5,23 @@
  */
 const { Pool } = require("pg");
 
+// Railway's private network (*.railway.internal) en localhost doen geen TLS;
+// publieke hosts (proxy.rlwy.net e.d.) juist wel, met self-signed cert.
+function sslFor(url) {
+  if (!url) return false;
+  let host = "";
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    return false;
+  }
+  if (host.endsWith(".internal") || host === "localhost" || host === "127.0.0.1") return false;
+  return { rejectUnauthorized: false };
+}
+
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL?.includes("railway")
-    ? { rejectUnauthorized: false }
-    : false,
+  ssl: sslFor(process.env.DATABASE_URL),
 });
 
 const DEFAULT_SETTINGS = {
@@ -20,6 +32,9 @@ const DEFAULT_SETTINGS = {
 };
 
 async function init() {
+  if (!process.env.DATABASE_URL) {
+    throw new Error("DATABASE_URL ontbreekt — koppel de Postgres-service aan deze app in Railway.");
+  }
   await pool.query(`
     CREATE TABLE IF NOT EXISTS sent_messages (
       id SERIAL PRIMARY KEY,

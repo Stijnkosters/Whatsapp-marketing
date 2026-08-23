@@ -7,16 +7,18 @@ Vervangt CK: WhatsApp (€42/mnd). Kosten: Railway ~$5/mnd + Meta per bericht (~
 
 ## STAP 1 — GitHub repo (5 min)
 
-1. Maak op github.com een **private** repo: `drivemax-recovery`
-2. Upload alle bestanden uit deze map (mapstructuur behouden):
+De repo staat al op GitHub: https://github.com/Stijnkosters/Whatsapp
+
+Platte structuur (geen submappen):
 
 ```
 package.json
 server.js
-lib/db.js
-lib/recovery.js
-public/index.html
+db.js
+recovery.js
+index.html
 .gitignore
+.env.example
 ```
 
 ## STAP 2 — Railway (10 min)
@@ -34,6 +36,14 @@ public/index.html
 | `META_TOKEN` | system user token uit Meta |
 | `ADMIN_USER` | `stijn` |
 | `ADMIN_PASSWORD` | sterk wachtwoord — dit is de login van je dashboard |
+
+Optioneel (alleen zetten als je wilt afwijken van de defaults):
+
+| Variable | Default | Waarvoor |
+|---|---|---|
+| `SHOPIFY_API_VERSION` | `2026-07` | Shopify verwijdert API-versies na 12 maanden. Loopt hij af, zet hier de nieuwe versie in — geen code-wijziging nodig. |
+| `META_API_VERSION` | `v23.0` | Idem voor de Meta Graph API. |
+| `TEMPLATE_1` / `TEMPLATE_2` | `checkout_reminder_1` / `_2` | Andere template-namen in Meta. |
 
 5. **Settings → Networking → Generate Domain** → je krijgt een URL zoals `drivemax-recovery.up.railway.app`. Dat is je dashboard.
 6. (Optioneel) Custom domain: voeg `recovery.drivemax.nl` toe als CNAME.
@@ -83,11 +93,13 @@ Frans toevoegen voor RouteGuard later = 1 regel code + 1 template-vertaling.
 ## STAP 4 — Shopify custom app (5 min)
 
 1. Shopify Admin → Settings → Apps and sales channels → **Develop apps** → Create app
-2. Naam: "Recovery" → Admin API scope: **`read_orders`**
+2. Naam: "Recovery" → Admin API scopes: **`read_orders`** EN **`read_customers`**
+   (zonder `read_customers` geeft Shopify een permission-fout op het telefoonnummer en gaat er nooit een bericht uit)
 3. Install → kopieer Admin API token (`shpat_...`) → env var `SHOPIFY_TOKEN` in Railway
 
 ## STAP 5 — Testen
 
+0. Check eerst `https://<jouw-url>/health` — die moet zonder login `{"ok":true,...}` geven. Zo niet: de app draait niet, kijk in Railway → Logs.
 1. Open je Railway-URL → log in met `ADMIN_USER` / `ADMIN_PASSWORD`
 2. Dashboard → **▶ Run nu handmatig** → moet "Run klaar: 0 verstuurd (X checkouts gecheckt)" geven
 3. Doe een test-checkout op drivemax.nl met je 06-nummer, reken niet af

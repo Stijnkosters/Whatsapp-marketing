@@ -14,7 +14,9 @@ const META_PHONE_ID = process.env.META_PHONE_ID;
 const META_TOKEN = process.env.META_TOKEN;
 const TEMPLATE_1 = process.env.TEMPLATE_1 || "checkout_reminder_1";
 const TEMPLATE_2 = process.env.TEMPLATE_2 || "checkout_reminder_2";
-const API_VERSION = "2025-01";
+// Shopify verwijdert API-versies na 12 maanden; overschrijfbaar via env zonder code-wijziging.
+const API_VERSION = process.env.SHOPIFY_API_VERSION || "2026-07";
+const META_VERSION = process.env.META_API_VERSION || "v23.0";
 
 // land → WhatsApp template-taalcode (Meta language codes)
 // Uitbreiden (bv. RouteGuard/FR): voeg regel toe + maak template-vertaling aan in Meta.
@@ -52,7 +54,7 @@ async function getAbandonedCheckouts(sinceISO) {
         nodes {
           id name createdAt abandonedCheckoutUrl
           totalPriceSet { shopMoney { amount } }
-          customer { firstName phone defaultAddress { phone countryCodeV2 } }
+          customer { firstName phone defaultPhoneNumber { phoneNumber } defaultAddress { phone countryCodeV2 } }
           billingAddress { phone countryCodeV2 }
           shippingAddress { phone countryCodeV2 }
           lineItems(first: 1) { nodes { title } }
@@ -131,6 +133,7 @@ function normalizePhone(raw, country) {
 
 function extractPhone(c, country) {
   return (
+    normalizePhone(c.customer?.defaultPhoneNumber?.phoneNumber, country) ||
     normalizePhone(c.customer?.phone, country) ||
     normalizePhone(c.shippingAddress?.phone, country) ||
     normalizePhone(c.billingAddress?.phone, country) ||
@@ -143,7 +146,7 @@ const maskPhone = (d) => (d ? d.slice(0, 4) + "•••" + d.slice(-3) : "");
 // ---------- WhatsApp ----------
 
 async function sendTemplate(phone, templateName, metaLang, bodyParams) {
-  const res = await fetch(`https://graph.facebook.com/v21.0/${META_PHONE_ID}/messages`, {
+  const res = await fetch(`https://graph.facebook.com/${META_VERSION}/${META_PHONE_ID}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${META_TOKEN}` },
     body: JSON.stringify({
@@ -168,11 +171,30 @@ async function sendTemplate(phone, templateName, metaLang, bodyParams) {
 
 // ---------- Hoofd-run (elke 15 min via cron) ----------
 
+let running = false;
+
 async function runRecovery() {
-  if (!SHOPIFY_STORE || !SHOPIFY_TOKEN || !META_PHONE_ID || !META_TOKEN) {
-    console.error("Env vars ontbreken — run overgeslagen.");
-    return { sent: 0, error: "env" };
+  const missing = Object.entries({ SHOPIFY_STORE, SHOPIFY_TOKEN, META_PHONE_ID, META_TOKEN })
+    .filter(([, v]) => !v)
+    .map(([k]) => k);
+  if (missing.length) {
+    const msg = `Env vars ontbreken: ${missing.join(", ")} — run overgeslagen.`;
+    console.error(msg);
+    return { sent: 0, checkouts: 0, error: msg };
   }
+  if (running) {
+    console.log("Vorige run loopt nog — deze overgeslagen.");
+    return { sent: 0, checkouts: 0, error: "Vorige run loopt nog" };
+  }
+  running = true;
+  try {
+    return await doRun();
+  } finally {
+    running = false;
+  }
+}
+
+async function doRun() {
   const s = await db.getSettings();
   const since = new Date(Date.now() - 3 * 86400000).toISOString();
   const checkouts = await getAbandonedCheckouts(since);

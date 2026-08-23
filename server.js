@@ -13,6 +13,9 @@ const { runRecovery, getRecovered } = require("./recovery");
 const app = express();
 app.use(express.json());
 
+// Healthcheck (zonder login, zodat Railway hem kan pingen)
+app.get("/health", (req, res) => res.json({ ok: true, at: new Date().toISOString() }));
+
 // ---------- Basic Auth (heel de app achter wachtwoord) ----------
 const USER = process.env.ADMIN_USER || "stijn";
 const PASS = process.env.ADMIN_PASSWORD;
@@ -70,9 +73,18 @@ app.post("/api/run", async (req, res) => {
 
 const PORT = process.env.PORT || 3000;
 (async () => {
-  await db.init();
-  cron.schedule("*/15 * * * *", () => {
-    runRecovery().catch((e) => console.error("Cron fout:", e.message));
-  });
+  try {
+    await db.init();
+  } catch (e) {
+    console.error("Database-init mislukt:", e.message);
+    process.exit(1);
+  }
+  cron.schedule(
+    "*/15 * * * *",
+    () => {
+      runRecovery().catch((e) => console.error("Cron fout:", e.message));
+    },
+    { timezone: "Europe/Amsterdam" }
+  );
   app.listen(PORT, () => console.log(`Drivemax Recovery live op poort ${PORT}`));
 })();
