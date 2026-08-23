@@ -3,8 +3,10 @@
  * - abandoned checkouts ophalen uit Shopify
  * - taal bepalen op basis van land klant (NL/BE→nl, DE/AT→de, PL→pl, rest→en)
  * - telefoonnummer normaliseren per land
+ * - korte doorstuurlink maken (eigen domein) i.p.v. de lange Shopify-URL
  * - WhatsApp template versturen in de juiste taal via Meta Cloud API
  * - dedup via Postgres (nooit 2x hetzelfde bericht naar dezelfde checkout)
+ * - afmeldingen respecteren (afmeldknop of "stop" terugsturen)
  */
 const db = require("./db");
 
@@ -17,6 +19,12 @@ const TEMPLATE_2 = process.env.TEMPLATE_2 || "checkout_reminder_2";
 // Shopify verwijdert API-versies na 12 maanden; overschrijfbaar via env zonder code-wijziging.
 const API_VERSION = process.env.SHOPIFY_API_VERSION || "2026-07";
 const META_VERSION = process.env.META_API_VERSION || "v23.0";
+
+// Basis van de korte link, bv. https://go.drivemax.nl. Zonder slash op het eind.
+const PUBLIC_URL = (
+  process.env.PUBLIC_URL ||
+  (process.env.RAILWAY_PUBLIC_DOMAIN ? `https://${process.env.RAILWAY_PUBLIC_DOMAIN}` : "")
+).replace(/\/+$/, "");
 
 // land → WhatsApp template-taalcode (Meta language codes)
 // Uitbreiden (bv. RouteGuard/FR): voeg regel toe + maak template-vertaling aan in Meta.
@@ -54,7 +62,11 @@ async function getAbandonedCheckouts(sinceISO) {
         nodes {
           id name createdAt abandonedCheckoutUrl
           totalPriceSet { shopMoney { amount } }
-          customer { firstName phone defaultPhoneNumber { phoneNumber } defaultAddress { phone countryCodeV2 } }
+          customer {
+            firstName
+            defaultPhoneNumber { phoneNumber marketingState }
+            defaultAddress { phone countryCodeV2 }
+          }
           billingAddress { phone countryCodeV2 }
           shippingAddress { phone countryCodeV2 }
           lineItems(first: 1) { nodes { title } }
@@ -134,7 +146,6 @@ function normalizePhone(raw, country) {
 function extractPhone(c, country) {
   return (
     normalizePhone(c.customer?.defaultPhoneNumber?.phoneNumber, country) ||
-    normalizePhone(c.customer?.phone, country) ||
     normalizePhone(c.shippingAddress?.phone, country) ||
     normalizePhone(c.billingAddress?.phone, country) ||
     normalizePhone(c.customer?.defaultAddress?.phone, country)
@@ -145,7 +156,35 @@ const maskPhone = (d) => (d ? d.slice(0, 4) + "•••" + d.slice(-3) : "");
 
 // ---------- WhatsApp ----------
 
-async function sendTemplate(phone, templateName, metaLang, bodyParams) {
+// Payload dat terugkomt in de webhook als de klant op de afmeldknop tikt.
+const OPT_OUT_PAYLOAD = "OPTOUT";
+
+async function sendTemplate(phone, templateName, metaLang, bodyParams, opts = {}) {
+  const { linkCode, optOutButton } = opts;
+  const components = [
+    { type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) },
+  ];
+  if (linkCode) {
+    // Knop 0 = linkknop, alleen het laatste stuk van de URL is variabel.
+    components.push({
+      type: "button",
+      sub_type: "url",
+      index: "0",
+      parameters: [{ type: "text", text: linkCode }],
+    });
+  }
+  if (linkCode && optOutButton) {
+    // Knop 1 = afmeldknop. Vast payload, zodat de webhook niet op tekst hoeft te matchen.
+    // Staat die knop niet in je template, zet hem dan uit in het dashboard: anders
+    // weigert Meta het hele bericht wegens een parameter voor een knop die niet bestaat.
+    components.push({
+      type: "button",
+      sub_type: "quick_reply",
+      index: "1",
+      parameters: [{ type: "payload", payload: OPT_OUT_PAYLOAD }],
+    });
+  }
+
   const res = await fetch(`https://graph.facebook.com/${META_VERSION}/${META_PHONE_ID}/messages`, {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: `Bearer ${META_TOKEN}` },
@@ -156,7 +195,7 @@ async function sendTemplate(phone, templateName, metaLang, bodyParams) {
       template: {
         name: templateName,
         language: { code: metaLang },
-        components: [{ type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) }],
+        components,
       },
     }),
   });
@@ -167,6 +206,62 @@ async function sendTemplate(phone, templateName, metaLang, bodyParams) {
   }
   console.log(`  ✓ ${templateName} [${metaLang}] → ${maskPhone(phone)}`);
   return true;
+}
+
+// ---------- Afmeldingen (webhook van Meta) ----------
+
+// Losse woorden waarmee klanten zich afmelden als ze de knop negeren en gewoon typen.
+const OPT_OUT_TEXTS = [
+  "stop", "stopp", "unsubscribe", "afmelden", "uitschrijven",
+  "geen berichten", "geen berichten meer", "geen reclame",
+  "abmelden", "keine nachrichten", "keine werbung",
+  "wypisz", "wypisz mnie", "nie chce", "nie chcę",
+];
+
+function isOptOutText(text) {
+  if (!text) return false;
+  const t = String(text).toLowerCase().replace(/[.!?,]/g, "").trim();
+  return OPT_OUT_TEXTS.includes(t);
+}
+
+// Meta post hier elk binnenkomend bericht naartoe. We doen er maar één ding mee:
+// kijken of iemand zich afmeldt. De rest negeren we bewust.
+async function handleWebhook(body) {
+  let found = 0;
+  for (const entry of body?.entry || []) {
+    for (const change of entry?.changes || []) {
+      for (const msg of change?.value?.messages || []) {
+        const from = String(msg.from || "").replace(/\D/g, "");
+        if (!from) continue;
+
+        let optOut = false;
+        let source = null;
+        if (msg.type === "button") {
+          // antwoordknop uit een template
+          if (msg.button?.payload === OPT_OUT_PAYLOAD || isOptOutText(msg.button?.text)) {
+            optOut = true;
+            source = "knop";
+          }
+        } else if (msg.type === "interactive") {
+          const btn = msg.interactive?.button_reply;
+          if (btn?.id === OPT_OUT_PAYLOAD || isOptOutText(btn?.title)) {
+            optOut = true;
+            source = "knop";
+          }
+        } else if (msg.type === "text" && isOptOutText(msg.text?.body)) {
+          optOut = true;
+          source = "tekst";
+        }
+
+        if (optOut) {
+          await db.addOptOut(from, maskPhone(from), source);
+          console.log(`  ⊘ afgemeld via ${source}: ${maskPhone(from)}`);
+          found++;
+        }
+      }
+    }
+  }
+  return { optOuts: found };
 }
 
 // ---------- Hoofd-run (elke 15 min via cron) ----------
@@ -196,6 +291,15 @@ async function runRecovery() {
 
 async function doRun() {
   const s = await db.getSettings();
+
+  // Met knoppen zit de link achter de knop, dus zonder PUBLIC_URL klopt er niets
+  // van de parameters en zou elk bericht bij Meta stuklopen. Dan liever niks sturen.
+  if (s.useButtons && !PUBLIC_URL) {
+    const msg = "PUBLIC_URL ontbreekt terwijl knoppen aanstaan — run overgeslagen.";
+    console.error(msg);
+    return { sent: 0, checkouts: 0, error: msg };
+  }
+
   const since = new Date(Date.now() - 3 * 86400000).toISOString();
   const checkouts = await getAbandonedCheckouts(since);
   console.log(`[run ${new Date().toISOString()}] ${checkouts.length} open abandoned checkout(s)`);
@@ -206,6 +310,8 @@ async function doRun() {
   ];
   const graceMin = (s.maxAgeGraceHours || 12) * 60;
   let sent = 0;
+  let skippedOptOut = 0;
+  let skippedNoConsent = 0;
 
   for (const c of checkouts) {
     const ageMin = (Date.now() - new Date(c.createdAt).getTime()) / 60000;
@@ -214,7 +320,21 @@ async function doRun() {
     if (!s.languages[langKey(metaLang)]) continue; // taal uitgeschakeld in dashboard
     const phone = extractPhone(c, country);
     if (!phone || !c.abandonedCheckoutUrl) continue;
-    const firstName = c.customer?.firstName || "";
+
+    // Afgemeld = nooit meer benaderen, ongeacht welke knoppen er verder aanstaan.
+    if (await db.isOptedOut(phone)) {
+      skippedOptOut++;
+      continue;
+    }
+
+    if (s.requireOptIn && c.customer?.defaultPhoneNumber?.marketingState !== "SUBSCRIBED") {
+      skippedNoConsent++;
+      continue;
+    }
+
+    // Zonder voornaam wordt de aanhef anders "Hoi ," of "Hoi -,".
+    const firstName =
+      c.customer?.firstName || s.nameFallback?.[langKey(metaLang)] || "there";
 
     for (const r of reminders) {
       if (!r.cfg?.enabled) continue;
@@ -222,11 +342,21 @@ async function doRun() {
       if (await db.hasSent(c.id, r.n)) continue;
       if (r.withDiscount && !s.reminder2.discountCode) continue;
 
-      const params = r.withDiscount
-        ? [firstName || "-", s.reminder2.discountCode, c.abandonedCheckoutUrl]
-        : [firstName || "-", c.abandonedCheckoutUrl];
+      let linkCode = null;
+      let params;
+      if (s.useButtons) {
+        linkCode = await db.getOrCreateLink(c.id, r.n, c.abandonedCheckoutUrl);
+        params = r.withDiscount ? [firstName, s.reminder2.discountCode] : [firstName];
+      } else {
+        params = r.withDiscount
+          ? [firstName, s.reminder2.discountCode, c.abandonedCheckoutUrl]
+          : [firstName, c.abandonedCheckoutUrl];
+      }
 
-      const ok = await sendTemplate(phone, r.template, metaLang, params);
+      const ok = await sendTemplate(phone, r.template, metaLang, params, {
+        linkCode,
+        optOutButton: s.optOutButton !== false,
+      });
       if (ok) {
         await db.recordSent({
           checkoutId: c.id,
@@ -244,8 +374,10 @@ async function doRun() {
       await new Promise((r2) => setTimeout(r2, 300));
     }
   }
-  console.log(`Run klaar: ${sent} bericht(en) verstuurd`);
-  return { sent, checkouts: checkouts.length };
+  console.log(
+    `Run klaar: ${sent} bericht(en) verstuurd, ${skippedOptOut} afgemeld overgeslagen, ${skippedNoConsent} zonder opt-in overgeslagen`
+  );
+  return { sent, checkouts: checkouts.length, skippedOptOut, skippedNoConsent };
 }
 
-module.exports = { runRecovery, getRecovered };
+module.exports = { runRecovery, getRecovered, handleWebhook, OPT_OUT_PAYLOAD };

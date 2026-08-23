@@ -23,7 +23,7 @@
   .status b{color:var(--txt);font-weight:500}
   .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--wa);margin-right:6px;box-shadow:0 0 8px var(--wa)}
 
-  .pipeline{display:grid;grid-template-columns:repeat(4,1fr);gap:0;margin:26px 0 8px;position:relative}
+  .pipeline{display:grid;grid-template-columns:repeat(5,1fr);gap:0;margin:26px 0 8px;position:relative}
   .pipeline::before{content:"";position:absolute;left:2%;right:2%;top:50%;border-top:2px dashed var(--line);z-index:0}
   .stage{position:relative;z-index:1;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px 14px;margin:0 6px;text-align:center}
   .stage .num{font-family:"Archivo",sans-serif;font-stretch:75%;font-weight:800;font-size:1.9rem;line-height:1}
@@ -69,6 +69,10 @@
   .saved{color:var(--wa);font-size:.68rem;text-align:center;margin-top:8px;opacity:0;transition:.3s}
   .saved.show{opacity:1}
   .empty{color:var(--dim);font-size:.76rem;padding:22px;text-align:center}
+  .fb{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}
+  .fb label{display:flex;align-items:center;gap:6px;font-size:.66rem;color:var(--dim)}
+  .fb input{width:100%;text-align:left;text-transform:none}
+  .note{font-size:.64rem;color:var(--dim);line-height:1.5;margin-top:10px}
   @media(max-width:860px){.grid{grid-template-columns:1fr}.pipeline{grid-template-columns:repeat(2,1fr);gap:10px}.pipeline::before{display:none}.stage{margin:0}}
 </style>
 </head>
@@ -108,12 +112,13 @@
 const $=id=>document.getElementById(id);
 const euro=n=>"€"+(n||0).toLocaleString("nl-NL",{minimumFractionDigits:2,maximumFractionDigits:2});
 const LANG_LABEL={nl:"🇳🇱 NL",de:"🇩🇪 DE",pl:"🇵🇱 PL",en:"🇬🇧 EN"};
-let S=null;
+let S=null,OPTOUTS=0;
 
 async function load(){
   const r=await fetch("/api/overview");
   const d=await r.json();
   S=d.settings;
+  OPTOUTS=d.stats.optOuts||0;
   renderPipeline(d);
   renderChart(d.stats.perDay);
   renderRecent(d.stats.recent);
@@ -125,12 +130,16 @@ async function load(){
 
 function renderPipeline(d){
   const t=r=>d.stats.totals.find(x=>x.reminder===r)||{sent:0,cart_value:0};
+  const k=r=>(d.stats.clicks||[]).find(x=>x.reminder===r)||{clicked:0,total_clicks:0};
   const r1=t(1),r2=t(2),rec=d.recovered;
+  const sent=r1.sent+r2.sent, clicked=k(1).clicked+k(2).clicked;
+  const ctr=sent?Math.round(clicked/sent*100):0;
   $("pipeline").innerHTML=`
   <div class="pipeline">
-    <div class="stage"><div class="num">${r1.sent+r2.sent}</div><div class="lbl">Berichten 30d</div><div class="sub">${euro(r1.cart_value+r2.cart_value)} cartwaarde</div></div>
+    <div class="stage"><div class="num">${sent}</div><div class="lbl">Berichten 30d</div><div class="sub">${euro(r1.cart_value+r2.cart_value)} cartwaarde</div></div>
     <div class="stage wa"><div class="num">${r1.sent}</div><div class="lbl">Reminder 1</div><div class="sub">na ${S.reminder1.delayMinutes} min</div></div>
     <div class="stage r2"><div class="num">${r2.sent}</div><div class="lbl">Reminder 2</div><div class="sub">na ${Math.round(S.reminder2.delayMinutes/60)} uur · code ${S.reminder2.discountCode||"—"}</div></div>
+    <div class="stage wa"><div class="num">${clicked}</div><div class="lbl">Kliks 30d</div><div class="sub">${ctr}% van verstuurd</div></div>
     <div class="stage wa"><div class="num">${rec?euro(rec.revenue):"—"}</div><div class="lbl">Recovered 30d</div><div class="sub">${rec?rec.orders+" orders via "+rec.code:"nog geen data"}</div></div>
   </div>`;
 }
@@ -158,7 +167,7 @@ function renderLangLegend(perLang){
 
 function renderRecent(recent){
   if(!recent.length){$("recent").innerHTML=`<div class="empty">Nog geen berichten verstuurd. Na de eerste run met activiteit verschijnt alles hier.</div>`;return}
-  $("recent").innerHTML=`<table><thead><tr><th>Tijd</th><th>Checkout</th><th>Naam</th><th>Land</th><th>Product</th><th>Type</th><th style="text-align:right">Cart</th></tr></thead><tbody>
+  $("recent").innerHTML=`<table><thead><tr><th>Tijd</th><th>Checkout</th><th>Naam</th><th>Land</th><th>Product</th><th>Type</th><th>Klik</th><th style="text-align:right">Cart</th></tr></thead><tbody>
   ${recent.map(m=>`<tr>
     <td>${new Date(m.sent_at).toLocaleString("nl-NL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td>
     <td>${m.checkout_name||""}</td>
@@ -166,6 +175,7 @@ function renderRecent(recent){
     <td><span class="flag">${m.country||"?"} · ${m.lang}</span></td>
     <td>${(m.product||"").slice(0,30)}</td>
     <td><span class="tag r${m.reminder}">${m.reminder===1?"R1":"R2"}</span></td>
+    <td>${m.clicks?`<span style="color:var(--wa)">${m.clicks}×</span>`:`<span style="color:var(--dim)">0</span>`}</td>
     <td class="amt">${euro(m.amount)}</td>
   </tr>`).join("")}</tbody></table>`;
 }
@@ -198,6 +208,28 @@ function renderSettings(){
         ${["nl","de","pl","en"].map(l=>`<span class="lang-chip ${S.languages[l]?"on":""}" data-lang="${l}">${LANG_LABEL[l]}</span>`).join("")}
       </div>
     </div>
+    <div class="set-row">
+      <div><label>Knoppen in bericht</label><small>linkknop + afmeldknop; moet kloppen met je template in Meta</small></div>
+      <label class="switch"><input type="checkbox" id="btns" ${S.useButtons?"checked":""}><span class="slider"></span></label>
+    </div>
+    <div class="set-row">
+      <div><label>Afmeldknop meesturen</label><small>tweede knop; uitzetten als Meta de combinatie weigert</small></div>
+      <label class="switch"><input type="checkbox" id="obtn" ${S.optOutButton?"checked":""}><span class="slider"></span></label>
+    </div>
+    <div class="set-row">
+      <div><label>Alleen met opt-in</label><small>sla klanten over die geen marketing-toestemming gaven</small></div>
+      <label class="switch"><input type="checkbox" id="optin" ${S.requireOptIn?"checked":""}><span class="slider"></span></label>
+    </div>
+    <div class="set-row" style="display:block">
+      <label>Aanhef zonder voornaam</label><small>gebruikt als de klant geen naam invulde</small>
+      <div class="fb">
+        ${["nl","de","pl","en"].map(l=>`<label>${LANG_LABEL[l]}<input type="text" data-fb="${l}" value="${(S.nameFallback&&S.nameFallback[l])||""}"></label>`).join("")}
+      </div>
+    </div>
+    <div class="set-row">
+      <div><label>Afgemeld</label><small>klanten die op de afmeldknop tikten of stop stuurden</small></div>
+      <span style="font-size:.9rem;font-weight:600">${OPTOUTS}</span>
+    </div>
     <button onclick="save()">Instellingen opslaan</button>
     <button class="ghost" onclick="runNow(this)">▶ Run nu handmatig</button>
     <div class="saved" id="saved">Opgeslagen ✓</div>`;
@@ -208,11 +240,16 @@ function renderSettings(){
 
 async function save(){
   const langs={};document.querySelectorAll(".lang-chip").forEach(ch=>langs[ch.dataset.lang]=ch.classList.contains("on"));
+  const nameFallback={};document.querySelectorAll("[data-fb]").forEach(i=>nameFallback[i.dataset.fb]=i.value);
   const body={
     reminder1:{enabled:$("r1on").checked,delayMinutes:+$("r1delay").value},
     reminder2:{enabled:$("r2on").checked,delayMinutes:+$("r2delay").value,discountCode:$("code").value},
     languages:langs,
-    maxAgeGraceHours:S.maxAgeGraceHours||12
+    maxAgeGraceHours:S.maxAgeGraceHours||12,
+    useButtons:$("btns").checked,
+    optOutButton:$("obtn").checked,
+    requireOptIn:$("optin").checked,
+    nameFallback
   };
   const r=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
   if(r.ok){$("saved").classList.add("show");setTimeout(()=>$("saved").classList.remove("show"),2000);load()}
@@ -224,7 +261,7 @@ async function runNow(btn){
   const r=await fetch("/api/run",{method:"POST"});
   const d=await r.json();
   btn.textContent=`▶ Run nu handmatig`;btn.disabled=false;
-  alert(d.error?("Fout: "+d.error):`Run klaar: ${d.sent} bericht(en) verstuurd (${d.checkouts} open checkouts gecheckt)`);
+  alert(d.error?("Fout: "+d.error):`Run klaar: ${d.sent} bericht(en) verstuurd (${d.checkouts} open checkouts gecheckt, ${d.skippedOptOut||0} afgemeld, ${d.skippedNoConsent||0} zonder opt-in)`);
   load();
 }
 
