@@ -73,6 +73,13 @@
   .fb label{display:flex;align-items:center;gap:6px;font-size:.66rem;color:var(--dim)}
   .fb input{width:100%;text-align:left;text-transform:none}
   .note{font-size:.64rem;color:var(--dim);line-height:1.5;margin-top:10px}
+  .warn{background:#3a1d1d;border:1px solid var(--danger);color:#FFD6D6;border-radius:8px;padding:10px 14px;font-size:.72rem;margin-top:16px;line-height:1.5}
+  .okbox{background:#10301f;border:1px solid var(--wa-dim);color:var(--wa);border-radius:8px;padding:10px 14px;font-size:.72rem;margin-top:16px}
+  .pill{display:inline-block;font-size:.64rem;padding:3px 8px;border-radius:20px;margin-top:6px;line-height:1.4}
+  .pill.ok{background:var(--wa-dim);color:var(--wa)} .pill.bad{background:#4a1f1f;color:var(--danger)} .pill.off{background:var(--line);color:var(--dim)}
+  select{background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--txt);font-family:inherit;font-size:.72rem;padding:7px 9px}
+  input.wide{width:100%;text-transform:none;margin-top:8px}
+  .tag.fail{background:#4a1f1f;color:var(--danger)} .tag.ok{background:var(--wa-dim);color:var(--wa)} .tag.pend{background:var(--line);color:var(--dim)}
   @media(max-width:860px){.grid{grid-template-columns:1fr}.pipeline{grid-template-columns:repeat(2,1fr);gap:10px}.pipeline::before{display:none}.stage{margin:0}}
 </style>
 </head>
@@ -83,6 +90,7 @@
     <div class="status" id="status"><span class="dot"></span>laden…</div>
   </header>
 
+  <div id="alerts"></div>
   <div id="pipeline"></div>
 
   <div class="grid">
@@ -90,15 +98,14 @@
       <h2>Berichten per dag</h2>
       <div class="box">
         <div class="legend">
-          <span><i style="background:var(--wa)"></i>Reminder 1</span>
-          <span><i style="background:var(--r2)"></i>Reminder 2 (korting)</span>
-          <span id="langlegend"></span>
+          <span><i style="background:var(--wa)"></i>Herinnering 1</span>
+          <span><i style="background:var(--r2)"></i>Herinnering 2</span>
         </div>
         <svg id="chart" viewBox="0 0 1040 150" width="100%"></svg>
       </div>
 
       <h2>Laatste berichten</h2>
-      <div class="box" style="padding:6px 12px" id="recent"></div>
+      <div class="box" style="padding:6px 12px;overflow-x:auto" id="recent"></div>
     </div>
 
     <div>
@@ -110,43 +117,53 @@
 
 <script>
 const $=id=>document.getElementById(id);
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const euro=n=>"€"+(n||0).toLocaleString("nl-NL",{minimumFractionDigits:2,maximumFractionDigits:2});
-const LANG_LABEL={nl:"🇳🇱 NL",de:"🇩🇪 DE",pl:"🇵🇱 PL",en:"🇬🇧 EN"};
-let S=null,OPTOUTS=0;
+const LANGS={nl:"NL",de:"DE",pl:"PL",en:"EN"};
+let S=null,D=null,DIRTY=false; // DIRTY = er staan niet-opgeslagen wijzigingen in de instellingen
 
 async function load(){
   const r=await fetch("/api/overview");
   const d=await r.json();
-  S=d.settings;
-  OPTOUTS=d.stats.optOuts||0;
+  if(d.error){$("alerts").innerHTML=`<div class="warn">Fout bij laden: ${esc(d.error)}</div>`;return}
+  D=d;S=d.settings;
+  renderAlerts(d);
   renderPipeline(d);
   renderChart(d.stats.perDay);
   renderRecent(d.stats.recent);
-  renderSettings();
-  renderLangLegend(d.stats.perLang);
-  const last=d.stats.recent[0]?.sent_at;
-  $("status").innerHTML=`<span class="dot"></span>laatste bericht: <b>${last?new Date(last).toLocaleString("nl-NL"):"nog geen"}</b>`;
+  if(!DIRTY)renderSettings(d); // niet overschrijven waar Stijn net mee bezig is
+  const last=d.stats.recent.find(m=>m.status==="sent")?.sent_at;
+  const run=d.lastRun?.at?new Date(d.lastRun.at).toLocaleTimeString("nl-NL",{hour:"2-digit",minute:"2-digit"}):"nog niet";
+  $("status").innerHTML=`<span class="dot" style="${S.enabled?"":"background:var(--dim);box-shadow:none"}"></span>${S.enabled?(S.testMode?"<b>testmodus</b>":"<b>live</b>"):"<b>uit</b>"} · laatste run: <b>${run}</b> · laatste bericht: <b>${last?new Date(last).toLocaleString("nl-NL"):"nog geen"}</b>`;
+}
+
+function renderAlerts(d){
+  const a=[];
+  if(d.config.missing.length)a.push(`Nog niet ingesteld in Railway: <b>${d.config.missing.map(esc).join(", ")}</b>. Er gaat niets de deur uit.`);
+  if(!d.config.webhookSecret)a.push("META_APP_SECRET ontbreekt: afmeldingen via de knop komen niet binnen.");
+  if(d.lastRun?.error)a.push(`Laatste run gaf een fout: ${esc(d.lastRun.error)}`);
+  if(S.discount.code&&d.discount&&!d.discount.ok)a.push(`Kortingscode <b>${esc(S.discount.code)}</b> werkt nu niet (${esc(d.discount.reason)}). ${S.discount.whenInactive==="skip"?"Er gaan dus <b>geen</b> berichten uit.":"Berichten gaan <b>zonder</b> korting."}`);
+  $("alerts").innerHTML=a.map(x=>`<div class="warn">${x}</div>`).join("")||(S.enabled?"":`<div class="warn">Versturen staat <b>uit</b>. Zet de hoofdschakelaar aan (eerst in testmodus met je eigen nummer).</div>`);
 }
 
 function renderPipeline(d){
-  const t=r=>d.stats.totals.find(x=>x.reminder===r)||{sent:0,cart_value:0};
-  const k=r=>(d.stats.clicks||[]).find(x=>x.reminder===r)||{clicked:0,total_clicks:0};
-  const r1=t(1),r2=t(2),rec=d.recovered;
-  const sent=r1.sent+r2.sent, clicked=k(1).clicked+k(2).clicked;
-  const ctr=sent?Math.round(clicked/sent*100):0;
+  const sum=k=>d.stats.totals.reduce((s,x)=>s+(x[k]||0),0);
+  const clicked=(d.stats.clicks||[]).reduce((s,x)=>s+(x.clicked||0),0);
+  const sent=sum("sent"),ctr=sent?Math.round(clicked/sent*100):0;
+  const rec=d.recovered;
   $("pipeline").innerHTML=`
   <div class="pipeline">
-    <div class="stage"><div class="num">${sent}</div><div class="lbl">Berichten 30d</div><div class="sub">${euro(r1.cart_value+r2.cart_value)} cartwaarde</div></div>
-    <div class="stage wa"><div class="num">${r1.sent}</div><div class="lbl">Reminder 1</div><div class="sub">na ${S.reminder1.delayMinutes} min</div></div>
-    <div class="stage r2"><div class="num">${r2.sent}</div><div class="lbl">Reminder 2</div><div class="sub">na ${Math.round(S.reminder2.delayMinutes/60)} uur · code ${S.reminder2.discountCode||"—"}</div></div>
-    <div class="stage wa"><div class="num">${clicked}</div><div class="lbl">Kliks 30d</div><div class="sub">${ctr}% van verstuurd</div></div>
-    <div class="stage wa"><div class="num">${rec?euro(rec.revenue):"—"}</div><div class="lbl">Recovered 30d</div><div class="sub">${rec?rec.orders+" orders via "+rec.code:"nog geen data"}</div></div>
+    <div class="stage"><div class="num">${sent}</div><div class="lbl">Verstuurd 30d</div><div class="sub">${euro(sum("cart_value"))} in winkelwagens</div></div>
+    <div class="stage r2"><div class="num">${sum("with_discount")}</div><div class="lbl">Met korting</div><div class="sub">${sent-sum("with_discount")} zonder korting</div></div>
+    <div class="stage wa"><div class="num">${clicked}</div><div class="lbl">Op knop getikt</div><div class="sub">${ctr}% van verstuurd</div></div>
+    <div class="stage wa"><div class="num">${sum("recovered")}</div><div class="lbl">Teruggekomen</div><div class="sub">${euro(sum("recovered_value"))} afgerekend na bericht</div></div>
+    <div class="stage"><div class="num" style="color:${sum("failed")?"var(--danger)":"inherit"}">${sum("failed")}</div><div class="lbl">Mislukt</div><div class="sub">${rec?rec.orders+" orders met code "+esc(rec.code):"—"}</div></div>
   </div>`;
 }
 
 function renderChart(perDay){
   const days={};
-  for(let i=13;i>=0;i--){const d=new Date(Date.now()-i*86400000).toISOString().slice(0,10);days[d]={1:0,2:0}}
+  for(let i=13;i>=0;i--){const d=new Date(Date.now()-i*86400000).toLocaleDateString("sv-SE",{timeZone:"Europe/Amsterdam"});days[d]={1:0,2:0}}
   for(const row of perDay){if(days[row.day])days[row.day][row.reminder]=row.n}
   const maxDay=Math.max(1,...Object.values(days).map(d=>d[1]+d[2]));
   const W=1040,H=150,bw=W/14;let bars="";
@@ -161,108 +178,152 @@ function renderChart(perDay){
   $("chart").innerHTML=bars;
 }
 
-function renderLangLegend(perLang){
-  $("langlegend").textContent=perLang.map(l=>`${(LANG_LABEL[l.lang]||l.lang)} ${l.n}`).join("  ·  ");
+function statusTag(m){
+  if(m.status==="failed")return `<span class="tag fail" title="${esc(m.error)}">mislukt</span>`;
+  if(m.status==="pending")return `<span class="tag pend">bezig</span>`;
+  return m.recovered_at?`<span class="tag ok">teruggekomen</span>`:`<span class="tag r${m.reminder}">${m.reminder===1?"H1":"H2"}</span>`;
 }
 
 function renderRecent(recent){
   if(!recent.length){$("recent").innerHTML=`<div class="empty">Nog geen berichten verstuurd. Na de eerste run met activiteit verschijnt alles hier.</div>`;return}
-  $("recent").innerHTML=`<table><thead><tr><th>Tijd</th><th>Checkout</th><th>Naam</th><th>Land</th><th>Product</th><th>Type</th><th>Klik</th><th style="text-align:right">Cart</th></tr></thead><tbody>
+  $("recent").innerHTML=`<table><thead><tr><th>Tijd</th><th>Checkout</th><th>Naam</th><th>Land</th><th>Product</th><th>Korting</th><th>Status</th><th>Klik</th><th style="text-align:right">Wagen</th></tr></thead><tbody>
   ${recent.map(m=>`<tr>
     <td>${new Date(m.sent_at).toLocaleString("nl-NL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td>
-    <td>${m.checkout_name||""}</td>
-    <td>${m.first_name||""} <span style="color:var(--dim)">+${m.phone_masked}</span></td>
-    <td><span class="flag">${m.country||"?"} · ${m.lang}</span></td>
-    <td>${(m.product||"").slice(0,30)}</td>
-    <td><span class="tag r${m.reminder}">${m.reminder===1?"R1":"R2"}</span></td>
+    <td>${esc(m.checkout_name)}</td>
+    <td>${esc(m.first_name)} <span style="color:var(--dim)">+${esc(m.phone_masked)}</span></td>
+    <td><span class="flag">${esc(m.country||"?")} · ${esc(m.lang)}</span></td>
+    <td>${esc((m.product||"").slice(0,30))}</td>
+    <td>${m.discount_code?esc(m.discount_code):`<span style="color:var(--dim)">—</span>`}</td>
+    <td>${statusTag(m)}</td>
     <td>${m.clicks?`<span style="color:var(--wa)">${m.clicks}×</span>`:`<span style="color:var(--dim)">0</span>`}</td>
     <td class="amt">${euro(m.amount)}</td>
   </tr>`).join("")}</tbody></table>`;
 }
 
-function renderSettings(){
+function discountPill(d){
+  if(!S.discount.code)return `<span class="pill off">geen code → bericht zonder korting</span>`;
+  if(!d)return "";
+  if(d.ok)return `<span class="pill ok">ACTIEF in Shopify · ${esc(d.percentText)}% · ${d.endsAt?"tot "+new Date(d.endsAt).toLocaleString("nl-NL"):"geen einddatum"}${d.appliesOncePerCustomer?" · 1x per klant":""}${d.minSubtotal?" · vanaf "+euro(d.minSubtotal):""}</span>`;
+  return `<span class="pill bad">${esc(d.state)} · ${esc(d.reason)}</span>`;
+}
+
+function sw(id,on){return `<label class="switch"><input type="checkbox" id="${id}" ${on?"checked":""}><span class="slider"></span></label>`}
+
+function renderSettings(d){
   $("settings").innerHTML=`
     <div class="set-row">
-      <div><label>Reminder 1</label><small>eerste herinnering, geen korting</small></div>
-      <label class="switch"><input type="checkbox" id="r1on" ${S.reminder1.enabled?"checked":""}><span class="slider"></span></label>
+      <div><label><b>Versturen aan</b></label><small>hoofdschakelaar; uit = er gaat niets de deur uit</small></div>${sw("enabled",S.enabled)}
     </div>
     <div class="set-row">
-      <div><label>Wachttijd reminder 1</label><small>minuten na verlaten checkout</small></div>
-      <input type="number" id="r1delay" value="${S.reminder1.delayMinutes}" min="15" step="15">
+      <div><label>Testmodus</label><small>alleen naar de testnummers hieronder</small></div>${sw("testMode",S.testMode)}
+    </div>
+    <div class="set-row" style="display:block">
+      <label>Testnummers</label><small>bv. 06 12345678, met komma's ertussen</small>
+      <input type="text" class="wide" id="testPhones" value="${esc((S.testPhones||[]).map(p=>"+"+p).join(", "))}">
     </div>
     <div class="set-row">
-      <div><label>Reminder 2</label><small>follow-up met kortingscode</small></div>
-      <label class="switch"><input type="checkbox" id="r2on" ${S.reminder2.enabled?"checked":""}><span class="slider"></span></label>
+      <div><label>Herinnering 1</label><small>het bericht dat CK nu ook stuurt</small></div>${sw("r1on",S.reminder1.enabled)}
     </div>
     <div class="set-row">
-      <div><label>Wachttijd reminder 2</label><small>minuten (1440 = 24 uur)</small></div>
+      <div><label>Wachttijd herinnering 1</label><small>minuten na verlaten checkout</small></div>
+      <input type="number" id="r1delay" value="${S.reminder1.delayMinutes}" min="5" step="5">
+    </div>
+    <div class="set-row">
+      <div><label>Herinnering 2</label><small>tweede bericht later (standaard uit)</small></div>${sw("r2on",S.reminder2.enabled)}
+    </div>
+    <div class="set-row">
+      <div><label>Wachttijd herinnering 2</label><small>minuten (1440 = 24 uur)</small></div>
       <input type="number" id="r2delay" value="${S.reminder2.delayMinutes}" min="60" step="60">
     </div>
+    <div class="set-row" style="display:block">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+        <div><label>Kortingscode</label><small>leeg = geen korting; wordt vóór elk bericht in Shopify gecontroleerd</small></div>
+        <input type="text" id="code" value="${esc(S.discount.code||"")}">
+      </div>
+      ${discountPill(d.discount)}
+    </div>
     <div class="set-row">
-      <div><label>Kortingscode</label><small>moet bestaan in Shopify → Discounts</small></div>
-      <input type="text" id="code" value="${S.reminder2.discountCode||""}">
+      <div><label>Als de code niet werkt</label><small>verlopen, gepauzeerd of niet gevonden</small></div>
+      <select id="whenInactive"><option value="without" ${S.discount.whenInactive!=="skip"?"selected":""}>bericht zonder korting</option><option value="skip" ${S.discount.whenInactive==="skip"?"selected":""}>geen bericht</option></select>
+    </div>
+    <div class="set-row">
+      <div><label>Code nog minstens geldig</label><small>uren; anders beloven we hem niet</small></div>
+      <input type="number" id="minHoursLeft" value="${S.discount.minHoursLeft??24}" min="0" step="1">
     </div>
     <div class="set-row" style="display:block">
-      <label>Talen actief</label><small style="margin-bottom:8px">klant krijgt bericht in eigen taal (land van adres)</small>
+      <label>Landen</label><small>NL en BE krijgen Nederlands. Andere landen kunnen pas na een wijziging in Railway (ALLOWED_COUNTRIES) en een goedgekeurd template in die taal.</small>
       <div class="langs" style="margin-top:8px">
-        ${["nl","de","pl","en"].map(l=>`<span class="lang-chip ${S.languages[l]?"on":""}" data-lang="${l}">${LANG_LABEL[l]}</span>`).join("")}
+        ${(d.allowedCountries||[]).map(c=>`<span class="lang-chip ${S.countries[c]?"on":""}" data-country="${c}">${c}</span>`).join("")}
       </div>
     </div>
     <div class="set-row">
-      <div><label>Knoppen in bericht</label><small>linkknop + afmeldknop; moet kloppen met je template in Meta</small></div>
-      <label class="switch"><input type="checkbox" id="btns" ${S.useButtons?"checked":""}><span class="slider"></span></label>
+      <div><label>Afmeldknop meesturen</label><small>knop "Geen berichten meer"; moet in het template staan</small></div>${sw("obtn",S.optOutButton)}
     </div>
     <div class="set-row">
-      <div><label>Afmeldknop meesturen</label><small>tweede knop; uitzetten als Meta de combinatie weigert</small></div>
-      <label class="switch"><input type="checkbox" id="obtn" ${S.optOutButton?"checked":""}><span class="slider"></span></label>
+      <div><label>Alleen met opt-in</label><small>alleen klanten met marketing-toestemming (sms) in Shopify</small></div>${sw("optin",S.requireOptIn)}
     </div>
     <div class="set-row">
-      <div><label>Alleen met opt-in</label><small>sla klanten over die geen marketing-toestemming gaven</small></div>
-      <label class="switch"><input type="checkbox" id="optin" ${S.requireOptIn?"checked":""}><span class="slider"></span></label>
+      <div><label>Zelfde nummer hooguit 1x per</label><small>uren, ook bij meerdere checkouts</small></div>
+      <input type="number" id="cooldown" value="${S.phoneCooldownHours}" min="0" step="1">
     </div>
     <div class="set-row" style="display:block">
-      <label>Aanhef zonder voornaam</label><small>gebruikt als de klant geen naam invulde</small>
+      <label>Aanhef zonder voornaam</label><small>"Hoi daar," als de klant geen naam invulde</small>
       <div class="fb">
-        ${["nl","de","pl","en"].map(l=>`<label>${LANG_LABEL[l]}<input type="text" data-fb="${l}" value="${(S.nameFallback&&S.nameFallback[l])||""}"></label>`).join("")}
+        ${Object.keys(LANGS).map(l=>`<label>${LANGS[l]}<input type="text" data-fb="${l}" value="${esc((S.nameFallback&&S.nameFallback[l])||"")}"></label>`).join("")}
       </div>
     </div>
     <div class="set-row">
-      <div><label>Afgemeld</label><small>klanten die op de afmeldknop tikten of stop stuurden</small></div>
-      <span style="font-size:.9rem;font-weight:600">${OPTOUTS}</span>
+      <div><label>Afgemeld</label><small>knop, "stop" getypt, of in WhatsApp zelf uitgezet</small></div>
+      <span style="font-size:.9rem;font-weight:600">${d.stats.optOuts||0}</span>
     </div>
     <button onclick="save()">Instellingen opslaan</button>
-    <button class="ghost" onclick="runNow(this)">▶ Run nu handmatig</button>
-    <div class="saved" id="saved">Opgeslagen ✓</div>`;
-  document.querySelectorAll(".lang-chip").forEach(ch=>{
-    ch.onclick=()=>{ch.classList.toggle("on")};
-  });
+    <button class="ghost" onclick="runNow(this,true)">Proefrun (verstuurt niets)</button>
+    <button class="ghost" onclick="runNow(this,false)">▶ Run nu</button>
+    <div class="saved" id="saved">Opgeslagen ✓</div>
+    <div class="note">Na aanzetten krijgen alleen checkouts van ná dat moment een bericht. Huidige start: ${S.activeSince?new Date(S.activeSince).toLocaleString("nl-NL"):"—"}</div>`;
+  document.querySelectorAll(".lang-chip").forEach(ch=>{ch.onclick=()=>{ch.classList.toggle("on");DIRTY=true}});
+  $("settings").oninput=$("settings").onchange=()=>{DIRTY=true};
 }
 
 async function save(){
-  const langs={};document.querySelectorAll(".lang-chip").forEach(ch=>langs[ch.dataset.lang]=ch.classList.contains("on"));
+  const countries={...S.countries};document.querySelectorAll("[data-country]").forEach(ch=>countries[ch.dataset.country]=ch.classList.contains("on"));
   const nameFallback={};document.querySelectorAll("[data-fb]").forEach(i=>nameFallback[i.dataset.fb]=i.value);
   const body={
+    enabled:$("enabled").checked,
+    testMode:$("testMode").checked,
+    testPhones:$("testPhones").value.split(",").map(x=>x.trim()).filter(Boolean),
     reminder1:{enabled:$("r1on").checked,delayMinutes:+$("r1delay").value},
-    reminder2:{enabled:$("r2on").checked,delayMinutes:+$("r2delay").value,discountCode:$("code").value},
-    languages:langs,
+    reminder2:{enabled:$("r2on").checked,delayMinutes:+$("r2delay").value},
+    discount:{code:$("code").value.trim(),whenInactive:$("whenInactive").value,minHoursLeft:+$("minHoursLeft").value},
+    countries,
     maxAgeGraceHours:S.maxAgeGraceHours||12,
-    useButtons:$("btns").checked,
+    phoneCooldownHours:+$("cooldown").value,
     optOutButton:$("obtn").checked,
     requireOptIn:$("optin").checked,
     nameFallback
   };
+  if(body.enabled&&!body.testMode&&!(S.enabled&&!S.testMode)&&!confirm("Versturen naar echte klanten aanzetten? Zet eerst de automatische winkelwagen-berichten in CK uit, anders krijgen klanten er twee."))return;
   const r=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
-  if(r.ok){$("saved").classList.add("show");setTimeout(()=>$("saved").classList.remove("show"),2000);load()}
-  else alert("Opslaan mislukt");
+  const d=await r.json().catch(()=>({}));
+  if(r.ok){DIRTY=false;$("saved").classList.add("show");setTimeout(()=>$("saved").classList.remove("show"),2000);load()}
+  else alert("Opslaan mislukt: "+(d.error||r.status));
 }
 
-async function runNow(btn){
-  btn.textContent="Bezig…";btn.disabled=true;
-  const r=await fetch("/api/run",{method:"POST"});
-  const d=await r.json();
-  btn.textContent=`▶ Run nu handmatig`;btn.disabled=false;
-  alert(d.error?("Fout: "+d.error):`Run klaar: ${d.sent} bericht(en) verstuurd (${d.checkouts} open checkouts gecheckt, ${d.skippedOptOut||0} afgemeld, ${d.skippedNoConsent||0} zonder opt-in)`);
-  load();
+async function runNow(btn,dry){
+  const label=btn.textContent;btn.textContent="Bezig…";btn.disabled=true;
+  try{
+    const r=await fetch("/api/run"+(dry?"?dry=1":""),{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const d=await r.json();
+    if(d.error){alert("Fout: "+d.error);return}
+    if(d.disabled){alert("Versturen staat uit. Gebruik de proefrun om te zien wat er zou gebeuren.");return}
+    const sk=d.skipped||{};
+    const skipTxt=`overgeslagen: ${sk.country||0} ander land, ${sk.phone||0} geen mobiel nummer, ${sk.noConsent||0} geen opt-in, ${sk.optOut||0} afgemeld, ${sk.ordered||0} al besteld, ${sk.cooldown||0} pas bericht gehad, ${sk.test||0} geen testnummer, ${sk.old||0} van vóór de start`;
+    if(dry){
+      alert(`Proefrun (niets verstuurd) — ${d.checkouts} checkouts bekeken.\n\n`+(d.planned.length?d.planned.map(p=>`${p.checkout} → ${p.phone} (${p.country}) · ${p.discount?"MET korting "+p.discount:"ZONDER korting"+(p.note?" ("+p.note+")":"")}`).join("\n"):"Nu niemand aan de beurt.")+`\n\n${skipTxt}`);
+    }else{
+      alert(`Run klaar: ${d.sent} verstuurd (${d.withDiscount} met korting), ${d.failed} mislukt, ${d.checkouts} checkouts bekeken.\n${skipTxt}`);
+    }
+  }finally{btn.textContent=label;btn.disabled=false;load()}
 }
 
 load();

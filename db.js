@@ -1,12 +1,13 @@
 /**
  * Database-laag (Railway Postgres via DATABASE_URL)
- * - sent_messages: elk verstuurd bericht (dedup + dashboard)
+ * - sent_messages: elk bericht (eerst vastgelegd, dan verstuurd → nooit dubbel)
  * - links: korte doorstuurlinks per checkout + kliks
  * - opt_outs: klanten die zich hebben afgemeld (nooit meer benaderen)
  * - settings: instelbaar via dashboard
  */
 const { Pool } = require("pg");
 const crypto = require("crypto");
+const { DEFAULT_SETTINGS, mergeSettings } = require("./settings");
 
 // Railway's private network (*.railway.internal) en localhost doen geen TLS;
 // publieke hosts (proxy.rlwy.net e.d.) juist wel, met self-signed cert.
@@ -27,18 +28,6 @@ const pool = new Pool({
   ssl: sslFor(process.env.DATABASE_URL),
 });
 
-const DEFAULT_SETTINGS = {
-  reminder1: { enabled: true, delayMinutes: 60 },
-  reminder2: { enabled: true, delayMinutes: 1440, discountCode: "TERUG5" },
-  languages: { nl: true, de: true, pl: true, en: true },
-  maxAgeGraceHours: 12, // hoe lang na de delay een cart nog benaderd mag worden
-  useButtons: true, // templates met linkknop + afmeldknop (zie SETUP-RAILWAY.md)
-  optOutButton: true, // tweede knop "geen berichten meer" meesturen
-  requireOptIn: false, // alleen versturen bij marketing-opt-in in Shopify
-  // Wat er in de aanhef komt als de klant geen voornaam heeft ingevuld.
-  nameFallback: { nl: "daar", de: "du", pl: "Kliencie", en: "there" },
-};
-
 async function init() {
   if (!process.env.DATABASE_URL) {
     throw new Error("DATABASE_URL ontbreekt — koppel de Postgres-service aan deze app in Railway.");
@@ -58,6 +47,16 @@ async function init() {
       sent_at TIMESTAMPTZ DEFAULT now(),
       UNIQUE (checkout_id, reminder)
     );
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'sent';
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS phone_hash TEXT;
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS template TEXT;
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS discount_code TEXT;
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS wa_message_id TEXT;
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS error TEXT;
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS recovered_at TIMESTAMPTZ;
+    ALTER TABLE sent_messages ADD COLUMN IF NOT EXISTS recovered_amount NUMERIC;
+    CREATE INDEX IF NOT EXISTS sent_messages_phone_hash ON sent_messages (phone_hash, sent_at);
+    CREATE INDEX IF NOT EXISTS sent_messages_wa_id ON sent_messages (wa_message_id);
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value JSONB NOT NULL
@@ -82,21 +81,13 @@ async function init() {
   `);
   const r = await pool.query(`SELECT 1 FROM settings WHERE key='config'`);
   if (!r.rowCount) {
-    await pool.query(`INSERT INTO settings (key, value) VALUES ('config', $1)`, [
-      JSON.stringify(DEFAULT_SETTINGS),
-    ]);
+    await pool.query(`INSERT INTO settings (key, value) VALUES ('config', $1)`, [JSON.stringify(DEFAULT_SETTINGS)]);
   }
 }
 
 async function getSettings() {
   const r = await pool.query(`SELECT value FROM settings WHERE key='config'`);
-  // merge met defaults zodat nieuwe velden na updates altijd bestaan
-  const saved = r.rows[0]?.value || {};
-  return {
-    ...DEFAULT_SETTINGS,
-    ...saved,
-    nameFallback: { ...DEFAULT_SETTINGS.nameFallback, ...(saved.nameFallback || {}) },
-  };
+  return mergeSettings(r.rows[0]?.value);
 }
 
 async function saveSettings(value) {
@@ -107,21 +98,99 @@ async function saveSettings(value) {
   );
 }
 
+// ---------- Berichten ----------
+
+// Bestaat er al een regel (verstuurd, bezig of mislukt)? Dan niet nog eens.
 async function hasSent(checkoutId, reminder) {
+  const r = await pool.query(`SELECT 1 FROM sent_messages WHERE checkout_id=$1 AND reminder=$2`, [checkoutId, reminder]);
+  return r.rowCount > 0;
+}
+
+// Kreeg dit nummer (bij een andere checkout) de laatste X uur al een bericht?
+async function sentToPhoneWithin(phoneHash, hours, exceptCheckoutId) {
   const r = await pool.query(
-    `SELECT 1 FROM sent_messages WHERE checkout_id=$1 AND reminder=$2`,
-    [checkoutId, reminder]
+    `SELECT 1 FROM sent_messages
+      WHERE phone_hash=$1 AND checkout_id<>$3 AND status IN ('sent','pending')
+        AND sent_at > now() - make_interval(hours => $2::int)
+      LIMIT 1`,
+    [phoneHash, hours, exceptCheckoutId]
   );
   return r.rowCount > 0;
 }
 
-async function recordSent(m) {
-  await pool.query(
+// Eerst de plek claimen, dan pas versturen. Lukt de claim niet, dan was een andere run sneller.
+async function claimSend(m) {
+  const r = await pool.query(
     `INSERT INTO sent_messages
-       (checkout_id, checkout_name, reminder, phone_masked, first_name, amount, product, lang, country)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-     ON CONFLICT (checkout_id, reminder) DO NOTHING`,
-    [m.checkoutId, m.checkoutName, m.reminder, m.phoneMasked, m.firstName, m.amount, m.product, m.lang, m.country]
+       (checkout_id, checkout_name, reminder, phone_masked, phone_hash, first_name, amount, product, lang, country,
+        template, discount_code, status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending')
+     ON CONFLICT (checkout_id, reminder) DO NOTHING
+     RETURNING id`,
+    [m.checkoutId, m.checkoutName, m.reminder, m.phoneMasked, m.phoneHash, m.firstName, m.amount, m.product, m.lang,
+     m.country, m.template, m.discountCode]
+  );
+  return r.rowCount > 0;
+}
+
+// Claim terugdraaien als er op het laatste moment toch niet verstuurd mag worden.
+async function releaseClaim(checkoutId, reminder) {
+  await pool.query(`DELETE FROM sent_messages WHERE checkout_id=$1 AND reminder=$2 AND status='pending'`, [checkoutId, reminder]);
+}
+
+// Wanneer kreeg deze checkout zijn laatste bericht? (ms, of null)
+async function lastSentAt(checkoutId) {
+  const r = await pool.query(
+    `SELECT MAX(sent_at) AS at FROM sent_messages WHERE checkout_id=$1 AND status IN ('sent','pending')`,
+    [checkoutId]
+  );
+  return r.rows[0]?.at ? new Date(r.rows[0].at).getTime() : null;
+}
+
+// Eén run tegelijk, ook als er (even) twee kopieën van de app draaien (bv. tijdens een deploy).
+// Postgres advisory lock op één vaste verbinding. Geeft null terug als een andere run bezig is.
+const RUN_LOCK_KEY = 4815162342;
+async function withRunLock(fn) {
+  const client = await pool.connect();
+  try {
+    const r = await client.query(`SELECT pg_try_advisory_lock($1) AS ok`, [RUN_LOCK_KEY]);
+    if (!r.rows[0].ok) return null;
+    try {
+      return await fn();
+    } finally {
+      await client.query(`SELECT pg_advisory_unlock($1)`, [RUN_LOCK_KEY]).catch(() => {});
+    }
+  } finally {
+    client.release();
+  }
+}
+
+async function markSent(checkoutId, reminder, waMessageId) {
+  await pool.query(
+    `UPDATE sent_messages SET status='sent', wa_message_id=$3, sent_at=now() WHERE checkout_id=$1 AND reminder=$2`,
+    [checkoutId, reminder, waMessageId]
+  );
+}
+
+async function markFailed(checkoutId, reminder, error) {
+  await pool.query(`UPDATE sent_messages SET status='failed', error=$3 WHERE checkout_id=$1 AND reminder=$2`, [
+    checkoutId, reminder, String(error).slice(0, 500),
+  ]);
+}
+
+// Meta meldt later via de webhook dat een bericht toch niet aankwam.
+async function markFailedByWaId(waMessageId, error) {
+  await pool.query(`UPDATE sent_messages SET status='failed', error=$2 WHERE wa_message_id=$1`, [
+    waMessageId, String(error).slice(0, 500),
+  ]);
+}
+
+// Checkout alsnog afgerekend na ons bericht → telt als teruggekomen.
+async function markRecovered(checkoutId, completedAt, amount) {
+  await pool.query(
+    `UPDATE sent_messages SET recovered_at=$2, recovered_amount=$3
+      WHERE checkout_id=$1 AND status='sent' AND recovered_at IS NULL AND sent_at <= $2`,
+    [checkoutId, completedAt, amount]
   );
 }
 
@@ -136,15 +205,14 @@ function makeCode(len = 7) {
   return out;
 }
 
-// Eén code per checkout+reminder, zodat kliks per reminder te tellen zijn.
-// Bij een herhaalde run komt dezelfde code terug in plaats van een nieuwe.
+// Eén code per checkout+herinnering, zodat kliks per herinnering te tellen zijn.
+// De url wordt elke keer bijgewerkt (met of zonder korting, wat er net verstuurd wordt).
 async function getOrCreateLink(checkoutId, reminder, url) {
-  const existing = await pool.query(
-    `SELECT code FROM links WHERE checkout_id=$1 AND reminder=$2`,
-    [checkoutId, reminder]
-  );
-  if (existing.rowCount) return existing.rows[0].code;
-
+  const existing = await pool.query(`SELECT code FROM links WHERE checkout_id=$1 AND reminder=$2`, [checkoutId, reminder]);
+  if (existing.rowCount) {
+    await pool.query(`UPDATE links SET url=$2 WHERE code=$1`, [existing.rows[0].code, url]);
+    return existing.rows[0].code;
+  }
   for (let attempt = 0; attempt < 5; attempt++) {
     const code = makeCode();
     const r = await pool.query(
@@ -195,8 +263,12 @@ async function addOptOut(phone, phoneMasked, source) {
 async function getStats() {
   const totals = await pool.query(`
     SELECT reminder,
-           COUNT(*)::int AS sent,
-           COALESCE(SUM(amount),0)::float AS cart_value
+           COUNT(*) FILTER (WHERE status='sent')::int AS sent,
+           COUNT(*) FILTER (WHERE status='sent' AND discount_code IS NOT NULL)::int AS with_discount,
+           COUNT(*) FILTER (WHERE status='failed')::int AS failed,
+           COUNT(*) FILTER (WHERE recovered_at IS NOT NULL)::int AS recovered,
+           COALESCE(SUM(recovered_amount) FILTER (WHERE recovered_at IS NOT NULL),0)::float AS recovered_value,
+           COALESCE(SUM(amount) FILTER (WHERE status='sent'),0)::float AS cart_value
     FROM sent_messages
     WHERE sent_at > now() - interval '30 days'
     GROUP BY reminder
@@ -205,14 +277,8 @@ async function getStats() {
     SELECT to_char(sent_at AT TIME ZONE 'Europe/Amsterdam','YYYY-MM-DD') AS day,
            reminder, COUNT(*)::int AS n
     FROM sent_messages
-    WHERE sent_at > now() - interval '14 days'
+    WHERE status='sent' AND sent_at > now() - interval '14 days'
     GROUP BY 1,2 ORDER BY 1
-  `);
-  const perLang = await pool.query(`
-    SELECT lang, COUNT(*)::int AS n
-    FROM sent_messages
-    WHERE sent_at > now() - interval '30 days'
-    GROUP BY lang ORDER BY n DESC
   `);
   const clicks = await pool.query(`
     SELECT reminder,
@@ -225,7 +291,7 @@ async function getStats() {
   const optOuts = await pool.query(`SELECT COUNT(*)::int AS n FROM opt_outs`);
   const recent = await pool.query(`
     SELECT s.checkout_name, s.reminder, s.phone_masked, s.first_name, s.amount::float,
-           s.product, s.lang, s.country, s.sent_at,
+           s.product, s.lang, s.country, s.sent_at, s.status, s.error, s.discount_code, s.recovered_at,
            COALESCE(l.clicks,0)::int AS clicks
     FROM sent_messages s
     LEFT JOIN links l ON l.checkout_id = s.checkout_id AND l.reminder = s.reminder
@@ -234,7 +300,6 @@ async function getStats() {
   return {
     totals: totals.rows,
     perDay: perDay.rows,
-    perLang: perLang.rows,
     clicks: clicks.rows,
     optOuts: optOuts.rows[0]?.n || 0,
     recent: recent.rows,
@@ -247,7 +312,15 @@ module.exports = {
   getSettings,
   saveSettings,
   hasSent,
-  recordSent,
+  sentToPhoneWithin,
+  claimSend,
+  releaseClaim,
+  lastSentAt,
+  withRunLock,
+  markSent,
+  markFailed,
+  markFailedByWaId,
+  markRecovered,
   getOrCreateLink,
   resolveLink,
   registerClick,

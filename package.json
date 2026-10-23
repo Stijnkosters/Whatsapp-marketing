@@ -1,10 +1,11 @@
 {
   "name": "drivemax-recovery",
-  "version": "1.0.0",
-  "description": "WhatsApp abandoned checkout recovery + dashboard (vervangt CK: WhatsApp)",
+  "version": "1.1.0",
+  "description": "WhatsApp-herinnering bij verlaten checkout + dashboard (vervangt CK: WhatsApp)",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test.js"
   },
   "engines": {
     "node": ">=20"
