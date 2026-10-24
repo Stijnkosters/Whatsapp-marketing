@@ -687,8 +687,15 @@ test("afmelden met gewone zinnen (NL/EN) telt; een gewone vraag niet", async () 
     "Please unsubscribe me",
     "Don't message me again",
     "no more messages",
+    "Ik wens geen berichten te ontvangen",
+    "Ik wens niet benaderd te worden",
+    "Graag geen contact meer",
+    "I do not wish to receive messages",
   ];
-  const vragen = ["wanneer wordt het geleverd?", "Past de lader in het stopcontact?", "De link werkt niet meer", "Ik heb geen bericht ontvangen"];
+  const vragen = [
+    "wanneer wordt het geleverd?", "Past de lader in het stopcontact?", "De link werkt niet meer", "Ik heb geen bericht ontvangen",
+    "Ik krijg geen contact met de klantenservice",
+  ];
   const messages = [
     ...stopZinnen.map((body, i) => ({ from: `3161000000${i}`, type: "text", text: { body } })),
     ...vragen.map((body, i) => ({ from: `3162000000${i}`, type: "text", text: { body } })),

@@ -222,8 +222,9 @@ Na de eerste start staat **versturen uit** en **testmodus aan**. Er gaat dus nie
 ## Stap 6 — Overstappen (in deze volgorde)
 
 > **Eerdere afmeldingen bij CK:** of CK afmeldingen heeft bewaard, is onbekend; deze app kent ze niet.
-> Vraag CK/Carthike om een export van afgemelde nummers (die kunnen dan in de afmeldlijst van de app),
-> of begin met **"Alleen met opt-in"** aan als je geen enkel risico wilt.
+> Vraag CK/Carthike om een export van afgemelde nummers (die kunnen dan in de afmeldlijst van de app).
+> **"Alleen met opt-in"** aanzetten verkleint het risico (alleen klanten met sms-toestemming in Shopify),
+> maar vervangt die export niet: of een afmelding bij CK die Shopify-toestemming intrekt, is onbekend.
 
 1. [ ] Test hierboven helemaal goed
 2. [ ] In CK: de automatische **Abandoned cart**-berichten **uit**

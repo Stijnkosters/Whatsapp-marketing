@@ -480,10 +480,18 @@ function isClearRejection(status, code) {
 // "Stop alsjeblieft". Hoofdletters, leestekens, accenten en emoji tellen niet. Bij twijfel = afmelden
 // (nooit meer een bericht is de veilige kant); een gewone vraag zonder zo'n zinsdeel telt niet.
 // Zelfstandige naamwoorden voor "berichten" en "reclame".
-const MSG_NOUN = String.raw`(?:bericht\w*|whatsapp\w*|apps|appjes?|reclame\w*|spam\w*|marketing|melding\w*|nieuwsbrie\w*|sms\w*|mail\w*|aanbieding\w*|notificatie\w*)`;
+const MSG_NOUN = String.raw`(?:bericht\w*|whatsapp\w*|apps|appjes?|reclame\w*|spam\w*|marketing|melding\w*|nieuwsbrie\w*|sms\w*|mail\w*|aanbieding\w*|notificatie\w*|contact)`;
 // Werkwoorden voor "berichten sturen / contact opnemen".
-const MSG_VERB = String.raw`(?:stuur\w*|sturen|verstuur\w*|app|appen|appt|contacteer\w*|contacteren|benader\w*|lastig\w*|ontvang\w*|bellen|bel|mailen|mail|berichten|sms|sms(?:en|t)|whatsappen)`;
+const MSG_VERB = String.raw`(?:stuur\w*|sturen|verstuur\w*|app|appen|appt|contacteer\w*|contacteren|benader\w*|lastig\w*|ontvang\w*|bellen|bel|mailen|mail|berichten|sms|sms(?:en|t)|whatsappen|gecontacteerd|gebeld|gemaild|geappt|gestoord)`;
 const W = String.raw`(?:\s+\w+)`; // één los woord ertussen
+// Woorden waarmee iemand zegt wat hij wil (of niet wil).
+const WISH = String.raw`(?:wil|wilt|willen|wens|wenst|wensen|hoef|hoeft|hoeven|graag|liever)`;
+// "geen + berichten-woord" is een afmelding ("ik wens geen berichten te ontvangen", "graag geen contact"),
+// behalve als het duidelijk een klacht is dat er iets níet aankwam ("ik heb geen bericht ontvangen",
+// "ik krijg geen contact met jullie") en er geen wens-woord in staat.
+const GEEN_MSG = new RegExp(String.raw`\bgeen${W}{0,2}\s+${MSG_NOUN}\b`);
+const NOT_RECEIVED = new RegExp(String.raw`\b(?:heb|hebt|heeft|had|hadden|kreeg|kregen|krijg|krijgt|ontving|ontvingen|ontvang|zie|zag|kan|kon|kun|kunt|lukt)\b${W}{0,2}\s+geen${W}{0,2}\s+${MSG_NOUN}\b`);
+const WISH_WORD = new RegExp(String.raw`\b${WISH}\b`);
 const OPT_OUT_PATTERNS = [
   // Nederlands
   /\bstop(?!contact)\w*/, // stop, stoppen, stopt, stopzetten (niet: stopcontact)
@@ -492,27 +500,29 @@ const OPT_OUT_PATTERNS = [
   /\bspam\w*/, new RegExp(String.raw`\bgeen${W}?\s+(?:reclame\w*|marketing|nieuwsbrie\w*|aanbieding\w*)`),
   // "geen berichten meer", "geen whatsapp-berichten van jullie meer"
   new RegExp(String.raw`\bgeen${W}{0,2}\s+${MSG_NOUN}\b${W}{0,3}\s+meer\b`),
-  // "ik wil geen berichten", "hoef geen appjes"
-  new RegExp(String.raw`\b(?:wil|wilt|willen|hoef|hoeft|hoeven)\b${W}{0,3}\s+geen${W}?\s+${MSG_NOUN}`),
   // "ik wil dit niet meer", "hoef geen korting meer"
-  new RegExp(String.raw`\b(?:wil|wilt|willen|hoef|hoeft|hoeven)\b${W}{0,3}\s+(?:niet|geen)\b${W}{0,2}\s+meer\b`),
+  new RegExp(String.raw`\b${WISH}\b${W}{0,3}\s+(?:niet|geen)\b${W}{0,2}\s+meer\b`),
+  // "ik wens niet benaderd te worden", "ik wil niet dat jullie me appen"
+  new RegExp(String.raw`\b${WISH}\b${W}{0,4}\s+(?:niet|geen)\b${W}{0,4}\s+${MSG_VERB}\b`),
   // "stuur me niet meer", "niet meer appen", "wil dit niet meer ontvangen"
   new RegExp(String.raw`\b${MSG_VERB}\b${W}{0,4}\s+niet\s+meer\b`),
   new RegExp(String.raw`\bniet\s+meer\b${W}{0,3}\s+${MSG_VERB}\b`),
-  /\bgeen\s+interesse\b/, /\bniet\s+(?:meer\s+)?geinteresseerd\b/,
+  /\bgeen\s+(?:interesse|behoefte)\b/, /\bniet\s+(?:meer\s+)?geinteresseerd\b/,
   /\blaat\s+(?:me|mij)\s+(?:met\s+rust|los)\b/, /\b(?:hou|houd)\s+(?:(?:er|ermee|mee|nou|nu|eens|toch)\s+){0,4}op\b/, /\bophouden\b/,
   /\b(?:haal|verwijder)\w*\s+(?:me|mij|mijn\s+(?:nummer|telefoonnummer|gegevens))\b/,
   /\bblokkeer\w*|\bblokkeren\b/,
   // Engels
-  /\bunsub\w*/, /\bopt\s*out\b/, /\bnot\s+interested\b/, /\bremove\s+me\b/, /\bleave\s+me\s+alone\b/,
+  /\bunsub\w*/, /\bopt\s*out\b/, /\bnot\s+interested\b/, /\bleave\s+me\s+alone\b/, /\btake\s+me\s+off\b/,
+  /\bremove\s+(?:me|my\s+(?:number|phone|details))\b/,
   /\bno\s+more\s+(?:\w+\s+)?(?:message|text|whatsapp|spam|ads|marketing|notification)\w*/,
-  /\b(?:don\s?t|do\s+not|never)\s+(?:\w+\s+)?(?:message|text|contact|whatsapp|send|write|bother|spam)\w*/,
+  /\b(?:don\s?t|do\s+not|no\s+longer)\s+(?:\w+\s+){0,4}(?:message|text|contact|whatsapp|send|write|bother|spam)\w*/, // "I do not wish to receive messages"
+  /\bnever\s+(?:\w+\s+)?(?:message|text|contact|whatsapp|send|write|bother|spam)\w*/,
   // Duits en Pools (voor als er later landen bij komen)
   /\babmeld\w*/, /\bkeine\s+(?:\w+\s+)?(?:nachricht\w*|werbung|whatsapp\w*|spam)/, /\bnicht\s+mehr\s+(?:schreib|kontakt|send)\w*/,
   /\bwypisz\w*/, /\bnie\s+chce\b/,
 ];
-// Korte berichten (hooguit 4 woorden) met "geen berichten", "no more" e.d. zijn altijd een afmelding.
-const SHORT_OPT_OUT = new RegExp(String.raw`^(?:\w+\s+)?(?:geen${W}?\s+${MSG_NOUN}|no\s+more|geen\s+meer)\b`);
+// Korte berichten (hooguit 4 woorden) met "no more" of "geen meer" zijn altijd een afmelding.
+const SHORT_OPT_OUT = /^(?:\w+\s+)?(?:no\s+more|geen\s+meer)\b/;
 
 function normalizeText(text) {
   return String(text)
@@ -531,6 +541,7 @@ function isOptOutText(text) {
   const glued = t.replace(/ /g, "");
   if (["stop", "afmelden", "uitschrijven", "unsubscribe"].includes(glued)) return true;
   if (t.split(" ").length <= 4 && SHORT_OPT_OUT.test(t)) return true;
+  if (GEEN_MSG.test(t) && (!NOT_RECEIVED.test(t) || WISH_WORD.test(t))) return true;
   return OPT_OUT_PATTERNS.some((re) => re.test(t));
 }
 
