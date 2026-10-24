@@ -11,9 +11,10 @@ twijfelt de app, dan gaat de versie **zonder** korting (of, als je dat kiest, he
 De app belooft dus alleen een korting die Shopify op dat moment als werkend meldt en die nog een tijd
 geldig is (standaard minstens 24 uur, instelbaar). Zet je de code daarna zelf uit, dan krijgt wie later klikt geen korting meer.
 
-> **Let op, nu meteen:** code `20` staat in Shopify op **EXPIRED** (sinds 23 okt 10:52 UTC).
-> Zolang dat zo is stuurt deze app de versie zonder korting. CK belooft intussen nog wél 20%.
-> Wil je de 20% houden: verleng de code in Shopify → Kortingen → `20` (einddatum later of geen).
+> **Stand 23 okt 19:20:** Stijn heeft code `20` opnieuw aangemaakt: **ACTIEF**, 20% op alle producten,
+> geen einddatum, niet combineerbaar met andere kortingen, niet 1x per klant, geen minimumbedrag.
+> Daarmee gaat de versie **met** korting de deur uit. Kijk bij de test (stap 5) wel echt na dat de 20%
+> in de checkout op de bestelling staat.
 
 Een tweede herinnering zit er nog in, maar staat standaard **uit**.
 
@@ -118,7 +119,8 @@ taal **Dutch (`nl`)**. De body eindigt bewust op vaste tekst en niet op een vari
 **Volgorde van de knoppen ligt vast:** eerst de linkknop, dan de afmeldknop. De app stuurt de link
 naar knop 1 en de afmelding naar knop 2. Omgedraaid = elk bericht mislukt.
 Staat de afmeldknop niet in het template, zet dan in het dashboard **"Afmeldknop meesturen"** uit.
-Wie zelf `stop` terugtypt wordt dan nog steeds afgemeld.
+Wie zelf terugtypt dat hij wil stoppen ("stop", "geen berichten meer", "afmelden", "unsubscribe" …)
+wordt dan nog steeds afgemeld.
 
 `{{2}}` is het percentage uit Shopify. Wordt code `20` ooit 15%, dan staat er vanzelf 15%.
 
@@ -206,7 +208,7 @@ Na de eerste start staat **versturen uit** en **testmodus aan**. Er gaat dus nie
 
 - [ ] `https://go.drivemax.nl/health` geeft `{"ok":true,…}` (zonder login)
 - [ ] Dashboard openen (login `stijn` + wachtwoord). Geen rode meldingen over ontbrekende instellingen
-- [ ] Kortingscode `20` staat groen op **ACTIEF · 20%** (rood = verlopen → eerst verlengen in Shopify)
+- [ ] Kortingscode `20` staat groen op **ACTIEF · 20%** (rood = de code werkt niet → eerst in Shopify → Kortingen nakijken)
 - [ ] **Proefrun** → laat zien wie een bericht zou krijgen en met of zonder korting; er gaat niets uit
 - [ ] Testnummer invullen (je eigen 06), **Versturen aan** + **Testmodus aan** → Opslaan
 - [ ] Testcheckout op drivemax.nl met dat 06-nummer en een NL-adres, niet afrekenen, 15–20 min wachten
@@ -218,6 +220,10 @@ Na de eerste start staat **versturen uit** en **testmodus aan**. Er gaat dus nie
   - [ ] tik op **Geen berichten meer** → "Afgemeld" gaat omhoog → een nieuwe testcheckout krijgt niets meer
 
 ## Stap 6 — Overstappen (in deze volgorde)
+
+> **Eerdere afmeldingen bij CK:** of CK afmeldingen heeft bewaard, is onbekend; deze app kent ze niet.
+> Vraag CK/Carthike om een export van afgemelde nummers (die kunnen dan in de afmeldlijst van de app),
+> of begin met **"Alleen met opt-in"** aan als je geen enkel risico wilt.
 
 1. [ ] Test hierboven helemaal goed
 2. [ ] In CK: de automatische **Abandoned cart**-berichten **uit**
@@ -267,7 +273,10 @@ WhatsApp Manager bij het nummer (nu: High).
 
 - Elke 5 minuten een run: het bericht gaat 15–20 minuten na de laatste activiteit in de checkout
 - Nooit dubbel: per checkout wordt het bericht eerst vastgelegd en dan pas verstuurd; mislukt = niet
-  opnieuw. Hetzelfde nummer krijgt hooguit 1 bericht per 24 uur, ook bij meerdere checkouts. Er draait
+  opnieuw. Hetzelfde nummer krijgt hooguit 1 bericht per 24 uur, ook bij meerdere checkouts. Is het
+  antwoord van Meta onduidelijk (time-out, netwerkfout, geen duidelijke foutcode), dan telt het bericht
+  als **verstuurd** ("onduidelijk" in het dashboard): het telt mee voor die 24 uur en wordt nooit opnieuw
+  geprobeerd. Alleen een duidelijke afwijzing door Meta staat als "mislukt". Er draait
   altijd maar één run tegelijk (slot in de database), ook als er tijdens een deploy even twee kopieën zijn
 - Vlak vóór elk bericht kijkt de app nog één keer of de klant zich niet net heeft afgemeld en of er
   tijdens de run iets aan de instellingen is veranderd; zo ja, dan stopt de run en geldt vanaf de
@@ -283,8 +292,10 @@ WhatsApp Manager bij het nummer (nu: High).
 - De knop wijst naar `go.drivemax.nl/r/<code>`; die stuurt door naar
   `drivemax.nl/discount/20?redirect=<eigen checkout>`. Dat is Shopify's eigen kortingslink: de code komt
   op de winkelwagen en de klant landt in zijn eigen checkout
-- Afmelden: knop, getypt `stop`/`afmelden`, of klant zette marketing van ons uit in WhatsApp
-  (Meta-fout 131050 of webhook `user_preferences`). Geldt voor altijd
+- Afmelden: knop, een getypte afmeldzin (Nederlands of Engels, ook in een zin: "stop alsjeblieft",
+  "ik wil geen berichten meer", "hoe meld ik me af", "unsubscribe" …; hoofdletters en leestekens tellen
+  niet; bij twijfel = afmelden), of klant zette marketing van ons uit in WhatsApp (Meta-fout 131050 of
+  webhook `user_preferences`). Geldt voor altijd
 - Webhook alleen met geldige handtekening van Meta (`META_APP_SECRET`); zonder secret weigert de app alles
   en verstuurt hij ook niets. De app antwoordt Meta pas "ok" als de afmelding is opgeslagen; lukt dat
   niet, dan probeert Meta het opnieuw

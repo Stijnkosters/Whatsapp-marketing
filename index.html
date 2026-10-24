@@ -157,7 +157,7 @@ function renderPipeline(d){
     <div class="stage r2"><div class="num">${sum("with_discount")}</div><div class="lbl">Met korting</div><div class="sub">${sent-sum("with_discount")} zonder korting</div></div>
     <div class="stage wa"><div class="num">${clicked}</div><div class="lbl">Op knop getikt</div><div class="sub">${ctr}% van verstuurd</div></div>
     <div class="stage wa"><div class="num">${sum("recovered")}</div><div class="lbl">Teruggekomen</div><div class="sub">${euro(sum("recovered_value"))} afgerekend na bericht</div></div>
-    <div class="stage"><div class="num" style="color:${sum("failed")?"var(--danger)":"inherit"}">${sum("failed")}</div><div class="lbl">Mislukt</div><div class="sub">${rec?rec.orders+" orders met code "+esc(rec.code):"—"}</div></div>
+    <div class="stage"><div class="num" style="color:${sum("failed")?"var(--danger)":"inherit"}">${sum("failed")}</div><div class="lbl">Mislukt${sum("unknown")?` · ${sum("unknown")} onduidelijk`:""}</div><div class="sub">${rec?rec.orders+" orders met code "+esc(rec.code):"—"}</div></div>
   </div>`;
 }
 
@@ -181,6 +181,7 @@ function renderChart(perDay){
 function statusTag(m){
   if(m.status==="failed")return `<span class="tag fail" title="${esc(m.error)}">mislukt</span>`;
   if(m.status==="pending")return `<span class="tag pend">bezig</span>`;
+  if(m.status==="unknown")return `<span class="tag pend" title="Onduidelijk antwoord van Meta; telt als verstuurd, wordt niet opnieuw geprobeerd. ${esc(m.error)}">onduidelijk</span>`;
   return m.recovered_at?`<span class="tag ok">teruggekomen</span>`:`<span class="tag r${m.reminder}">${m.reminder===1?"H1":"H2"}</span>`;
 }
 
@@ -321,7 +322,7 @@ async function runNow(btn,dry){
     if(dry){
       alert(`Proefrun (niets verstuurd) — ${d.checkouts} checkouts bekeken.\n\n`+(d.planned.length?d.planned.map(p=>`${p.checkout} → ${p.phone} (${p.country}) · ${p.discount?"MET korting "+p.discount:"ZONDER korting"+(p.note?" ("+p.note+")":"")}`).join("\n"):"Nu niemand aan de beurt.")+`\n\n${skipTxt}`);
     }else{
-      alert(`Run klaar: ${d.sent} verstuurd (${d.withDiscount} met korting), ${d.failed} mislukt, ${d.checkouts} checkouts bekeken.\n${skipTxt}`);
+      alert(`Run klaar: ${d.sent} verstuurd (${d.withDiscount} met korting), ${d.failed} mislukt, ${d.unknown||0} onduidelijk (telt als verstuurd), ${d.checkouts} checkouts bekeken.\n${skipTxt}`);
     }
   }finally{btn.textContent=label;btn.disabled=false;load()}
 }

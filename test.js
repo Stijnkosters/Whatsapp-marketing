@@ -30,6 +30,9 @@ const R = require("./recovery");
 
 // ---------- Nep-database ----------
 
+// Zelfde als in db.js: deze statussen tellen als "misschien aangekomen".
+const MAYBE_DELIVERED = ["sent", "pending", "unknown"];
+
 function memDb(settings) {
   const st = { settings: mergeSettings(settings), rows: [], links: [], optOuts: new Map(), settingsReads: 0, locked: false };
   return {
@@ -37,11 +40,11 @@ function memDb(settings) {
     async getSettings() { st.settingsReads++; return mergeSettings(st.onSettingsRead ? st.onSettingsRead(st.settingsReads, st.settings) : st.settings); },
     async withRunLock(fn) { if (st.locked) return null; st.locked = true; try { return await fn(); } finally { st.locked = false; } },
     async releaseClaim(id, n) { st.rows = st.rows.filter((r) => !(r.checkoutId === id && r.reminder === n && r.status === "pending")); },
-    async lastSentAt(id) { const t = st.rows.filter((r) => r.checkoutId === id && ["sent", "pending"].includes(r.status)).map((r) => r.at); return t.length ? Math.max(...t) : null; },
+    async lastSentAt(id) { const t = st.rows.filter((r) => r.checkoutId === id && MAYBE_DELIVERED.includes(r.status)).map((r) => r.at); return t.length ? Math.max(...t) : null; },
     async hasSent(id, n) { return st.rows.some((r) => r.checkoutId === id && r.reminder === n); },
     async sentToPhoneWithin(hash, hours, exceptId) {
       const since = Date.now() - hours * 3600000;
-      return st.rows.some((r) => r.phoneHash === hash && r.checkoutId !== exceptId && ["sent", "pending"].includes(r.status) && r.at > since);
+      return st.rows.some((r) => r.phoneHash === hash && r.checkoutId !== exceptId && MAYBE_DELIVERED.includes(r.status) && r.at > since);
     },
     async claimSend(m) {
       if (st.rows.some((r) => r.checkoutId === m.checkoutId && r.reminder === m.reminder)) return false;
@@ -50,6 +53,7 @@ function memDb(settings) {
       return true;
     },
     async markSent(id, n, wa) { Object.assign(st.rows.find((r) => r.checkoutId === id && r.reminder === n), { status: "sent", wa }); },
+    async markUnknown(id, n, error) { Object.assign(st.rows.find((r) => r.checkoutId === id && r.reminder === n), { status: "unknown", error, at: Date.now() }); },
     async markFailed(id, n, error) { Object.assign(st.rows.find((r) => r.checkoutId === id && r.reminder === n), { status: "failed", error }); },
     async markFailedByWaId(wa, error) { const r = st.rows.find((x) => x.wa === wa); if (r) Object.assign(r, { status: "failed", error }); },
     async markRecovered(id, at, amount) { for (const r of st.rows) if (r.checkoutId === id && r.status === "sent") Object.assign(r, { recoveredAt: at, amount }); },
@@ -102,6 +106,8 @@ function resetWorld(settings = {}) {
     discountError: false,
     ordersFor: () => [],
     metaError: null,
+    metaUnclear: null,
+    unclearSends: 0,
     sends: [],
     calls: [],
     queries: [],
@@ -136,6 +142,10 @@ global.fetch = async (url, init = {}) => {
   }
   if (url === "https://graph.facebook.com/v26.0/1234567890/messages") {
     const body = JSON.parse(init.body);
+    if (world.metaUnclear === "netwerk") { world.unclearSends++; throw new TypeError("fetch failed (socket hang up)"); }
+    if (world.metaUnclear === "timeout") { world.unclearSends++; throw new DOMException("The operation was aborted due to timeout", "TimeoutError"); }
+    if (world.metaUnclear === "500") { world.unclearSends++; return json({ error: { code: 131000, message: "Something went wrong" } }, 500); }
+    if (world.metaUnclear === "geen-id") { world.unclearSends++; return json({ messaging_product: "whatsapp" }); }
     if (world.metaError) return json({ error: world.metaError }, 400);
     world.sends.push(body);
     return json({ messages: [{ id: "wamid.TEST" + world.sends.length }] });
@@ -613,6 +623,97 @@ test("webhook: pas 200 als de afmelding is opgeslagen; fout bij opslaan = 500 (M
   db.addOptOut = keep;
   assert.equal(await R.webhookStatus(raw, sig, body, secret), 200);
   assert.ok(db.st.optOuts.has("31612345678"));
+});
+
+// ---------- Tests bij de eindreview van Astra (24 okt) ----------
+
+for (const mode of ["netwerk", "timeout", "500", "geen-id"]) {
+  test(`onduidelijk verzendresultaat (${mode}) → telt als verstuurd: afkoelperiode geldt, checkout nooit opnieuw`, async () => {
+    const db = resetWorld();
+    checkout({ phone: "06 12345678", customerId: "gid://shopify/Customer/1" });
+    world.metaUnclear = mode;
+    let r = await R.runRecovery();
+    assert.equal(r.unknown, 1);
+    assert.equal(r.failed, 0);
+    assert.equal(r.sent, 0);
+    assert.equal(db.st.rows[0].status, "unknown");
+    assert.equal(world.unclearSends, 1);
+
+    // Meta werkt weer: dezelfde checkout krijgt géén tweede poging.
+    world.metaUnclear = null;
+    r = await R.runRecovery();
+    assert.equal(world.unclearSends + world.sends.length, 1);
+
+    // Nieuwe checkout van hetzelfde nummer binnen 24 uur: afkoelperiode, niets versturen.
+    checkout({ phone: "+31 6 1234 5678", customerId: "gid://shopify/Customer/2" });
+    r = await R.runRecovery();
+    assert.equal(r.skipped.cooldown, 1);
+    assert.equal(world.sends.length, 0);
+
+    // Een ander nummer gaat gewoon door.
+    checkout({ phone: "06 87654321", customerId: "gid://shopify/Customer/3" });
+    r = await R.runRecovery();
+    assert.deepEqual(world.sends.map((x) => x.to), ["31687654321"]);
+  });
+}
+
+test("alleen een duidelijke afwijzing (4xx met concrete foutcode) telt als 'mislukt'; 4xx zonder foutcode = onduidelijk", async () => {
+  let db = resetWorld();
+  world.metaError = { code: 132001, message: "Template does not exist" };
+  checkout({ phone: "06 12345678" });
+  let r = await R.runRecovery();
+  assert.equal(r.failed, 1);
+  assert.equal(r.unknown, 0);
+  assert.equal(db.st.rows[0].status, "failed");
+
+  db = resetWorld();
+  world.metaError = { message: "Bad request" }; // geen code: niet zeker dat er niets aankwam
+  checkout({ phone: "06 12345678" });
+  r = await R.runRecovery();
+  assert.equal(r.unknown, 1);
+  assert.equal(db.st.rows[0].status, "unknown");
+});
+
+test("afmelden met gewone zinnen (NL/EN) telt; een gewone vraag niet", async () => {
+  const db = resetWorld();
+  const stopZinnen = [
+    "Ik wil geen berichten meer",
+    "Stop alsjeblieft",
+    "STOP!!!",
+    "Hoe kan ik me afmelden?",
+    "Stuur me niet meer",
+    "Geen WhatsApp meer aub 🙏",
+    "Ik wil dit niet meer ontvangen",
+    "Please unsubscribe me",
+    "Don't message me again",
+    "no more messages",
+  ];
+  const vragen = ["wanneer wordt het geleverd?", "Past de lader in het stopcontact?", "De link werkt niet meer", "Ik heb geen bericht ontvangen"];
+  const messages = [
+    ...stopZinnen.map((body, i) => ({ from: `3161000000${i}`, type: "text", text: { body } })),
+    ...vragen.map((body, i) => ({ from: `3162000000${i}`, type: "text", text: { body } })),
+  ];
+  const res = await R.handleWebhook({ entry: [{ changes: [{ value: { messages } }] }] });
+  assert.equal(res.optOuts, stopZinnen.length);
+  for (let i = 0; i < stopZinnen.length; i++) assert.equal(db.st.optOuts.get(`3161000000${i}`), "tekst", stopZinnen[i]);
+  for (let i = 0; i < vragen.length; i++) assert.ok(!db.st.optOuts.has(`3162000000${i}`), vragen[i]);
+
+  // Afgemeld via een zin → volgende checkout krijgt niets; wie een vraag stelde wel.
+  checkout({ phone: "06 10000000", customerId: "gid://shopify/Customer/1" });
+  checkout({ phone: "06 20000000", customerId: "gid://shopify/Customer/2" });
+  const r = await R.runRecovery();
+  assert.equal(r.skipped.optOut, 1);
+  assert.deepEqual(world.sends.map((x) => x.to), ["31620000000"]);
+});
+
+test("afmeldknop met andere knoptekst, keuze uit een lijst en bijschrift bij een foto tellen ook", async () => {
+  const db = resetWorld();
+  await R.handleWebhook({ entry: [{ changes: [{ value: { messages: [
+    { from: "31611111111", type: "interactive", interactive: { type: "button_reply", button_reply: { id: R.OPT_OUT_PAYLOAD, title: "Nee dank je" } } },
+    { from: "31622222222", type: "image", image: { caption: "stop met deze berichten" } },
+    { from: "31633333333", type: "interactive", interactive: { type: "list_reply", list_reply: { id: "x", title: "Afmelden" } } },
+  ] } }] }] });
+  assert.deepEqual([...db.st.optOuts.keys()].sort(), ["31611111111", "31622222222", "31633333333"]);
 });
 
 test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook na de extra tests)", () => {

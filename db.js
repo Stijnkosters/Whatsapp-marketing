@@ -1,6 +1,7 @@
 /**
  * Database-laag (Railway Postgres via DATABASE_URL)
  * - sent_messages: elk bericht (eerst vastgelegd, dan verstuurd → nooit dubbel)
+ *   status: pending (bezig) · sent · unknown (onduidelijk, telt als verstuurd) · failed (afgewezen)
  * - links: korte doorstuurlinks per checkout + kliks
  * - opt_outs: klanten die zich hebben afgemeld (nooit meer benaderen)
  * - settings: instelbaar via dashboard
@@ -106,11 +107,15 @@ async function hasSent(checkoutId, reminder) {
   return r.rowCount > 0;
 }
 
+// Statussen die als "misschien aangekomen" tellen: verstuurd, bezig, en onduidelijk verzendresultaat.
+// Alleen 'failed' (duidelijk afgewezen door Meta) telt niet mee.
+const MAYBE_DELIVERED = `('sent','pending','unknown')`;
+
 // Kreeg dit nummer (bij een andere checkout) de laatste X uur al een bericht?
 async function sentToPhoneWithin(phoneHash, hours, exceptCheckoutId) {
   const r = await pool.query(
     `SELECT 1 FROM sent_messages
-      WHERE phone_hash=$1 AND checkout_id<>$3 AND status IN ('sent','pending')
+      WHERE phone_hash=$1 AND checkout_id<>$3 AND status IN ${MAYBE_DELIVERED}
         AND sent_at > now() - make_interval(hours => $2::int)
       LIMIT 1`,
     [phoneHash, hours, exceptCheckoutId]
@@ -141,7 +146,7 @@ async function releaseClaim(checkoutId, reminder) {
 // Wanneer kreeg deze checkout zijn laatste bericht? (ms, of null)
 async function lastSentAt(checkoutId) {
   const r = await pool.query(
-    `SELECT MAX(sent_at) AS at FROM sent_messages WHERE checkout_id=$1 AND status IN ('sent','pending')`,
+    `SELECT MAX(sent_at) AS at FROM sent_messages WHERE checkout_id=$1 AND status IN ${MAYBE_DELIVERED}`,
     [checkoutId]
   );
   return r.rows[0]?.at ? new Date(r.rows[0].at).getTime() : null;
@@ -169,6 +174,15 @@ async function markSent(checkoutId, reminder, waMessageId) {
   await pool.query(
     `UPDATE sent_messages SET status='sent', wa_message_id=$3, sent_at=now() WHERE checkout_id=$1 AND reminder=$2`,
     [checkoutId, reminder, waMessageId]
+  );
+}
+
+// Onduidelijk verzendresultaat (time-out, netwerkfout, geen duidelijke fout van Meta): misschien wél
+// aangekomen. Telt mee voor de afkoelperiode en wordt nooit opnieuw geprobeerd.
+async function markUnknown(checkoutId, reminder, error) {
+  await pool.query(
+    `UPDATE sent_messages SET status='unknown', error=$3, sent_at=now() WHERE checkout_id=$1 AND reminder=$2`,
+    [checkoutId, reminder, String(error).slice(0, 500)]
   );
 }
 
@@ -266,6 +280,7 @@ async function getStats() {
            COUNT(*) FILTER (WHERE status='sent')::int AS sent,
            COUNT(*) FILTER (WHERE status='sent' AND discount_code IS NOT NULL)::int AS with_discount,
            COUNT(*) FILTER (WHERE status='failed')::int AS failed,
+           COUNT(*) FILTER (WHERE status='unknown')::int AS unknown,
            COUNT(*) FILTER (WHERE recovered_at IS NOT NULL)::int AS recovered,
            COALESCE(SUM(recovered_amount) FILTER (WHERE recovered_at IS NOT NULL),0)::float AS recovered_value,
            COALESCE(SUM(amount) FILTER (WHERE status='sent'),0)::float AS cart_value
@@ -318,6 +333,7 @@ module.exports = {
   lastSentAt,
   withRunLock,
   markSent,
+  markUnknown,
   markFailed,
   markFailedByWaId,
   markRecovered,

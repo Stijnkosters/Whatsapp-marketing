@@ -7,7 +7,9 @@
  *   werkt gaat de variant MET korting de deur uit, anders die ZONDER (of niets)
  * - korte link op eigen domein die de eigen checkout van de klant opent, met de code erop
  * - nooit dubbel: per checkout, per herinnering, en per nummer een afkoelperiode
- * - afmeldingen respecteren (knop, getypte "stop", of WhatsApp-instelling van de klant)
+ * - afmeldingen respecteren (knop, getypte afmeldzin zoals "stop" of "geen berichten meer",
+ *   of WhatsApp-instelling van de klant); bij twijfel = afmelden
+ * - onduidelijk verzendresultaat = telt als verstuurd (afkoelperiode), nooit opnieuw proberen
  */
 const crypto = require("crypto");
 const { allowedCountries, mergeSettings } = require("./settings");
@@ -447,33 +449,102 @@ async function sendTemplate(phone, templateName, metaLang, bodyParams, { linkCod
         type: "template",
         template: { name: templateName, language: { code: metaLang }, components },
       }),
+      // Blijft Meta hangen, dan niet de hele run (en het slot) vasthouden. Telt als onduidelijk.
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
     status = res.status;
     json = await res.json();
   } catch (e) {
-    return { ok: false, error: { code: null, message: `Geen antwoord van Meta: ${e.message}` } };
+    // Netwerkfout, time-out of onleesbaar antwoord: het verzoek kan Meta wél bereikt hebben.
+    return { ok: false, unclear: true, error: { code: null, message: `Geen duidelijk antwoord van Meta: ${e.message}` } };
   }
-  if (json.error || !json.messages?.[0]?.id) {
-    const err = json.error || {};
-    return { ok: false, error: { code: err.code ?? null, message: String(err.message || `HTTP ${status}`).slice(0, 300) } };
-  }
-  return { ok: true, id: json.messages[0].id };
+  if (json?.messages?.[0]?.id && !json.error) return { ok: true, id: json.messages[0].id };
+  const err = json?.error || {};
+  const code = /^\d+$/.test(String(err.code ?? "")) ? Number(err.code) : null;
+  const error = { code, message: String(err.message || `HTTP ${status}`).slice(0, 300) };
+  return { ok: false, unclear: !isClearRejection(status, code), error };
+}
+
+// Alleen een duidelijke afwijzing door Meta betekent zeker "niet afgeleverd": een 4xx-antwoord met
+// een concrete foutcode. Al het andere (5xx, geen foutcode, algemene "er ging iets mis"-codes,
+// 2xx zonder bericht-id) is onduidelijk en telt als mogelijk afgeleverd.
+const SEND_TIMEOUT_MS = 30000;
+const META_GENERIC_ERRORS = new Set([1, 2, 131000]);
+function isClearRejection(status, code) {
+  return status >= 400 && status < 500 && code !== null && !META_GENERIC_ERRORS.has(code);
 }
 
 // ---------- Afmeldingen en status (webhook van Meta) ----------
 
-// Losse woorden waarmee klanten zich afmelden als ze de knop negeren en zelf typen.
-const OPT_OUT_TEXTS = [
-  "stop", "stoppen", "stopp", "unsubscribe", "afmelden", "uitschrijven",
-  "geen berichten", "geen berichten meer", "geen reclame",
-  "abmelden", "keine nachrichten", "keine nachrichten mehr", "keine werbung",
-  "wypisz", "wypisz mnie", "nie chce", "nie chcę",
+// Getypte afmeldingen. Niet alleen losse woorden: ook zinnen als "Ik wil geen berichten meer" of
+// "Stop alsjeblieft". Hoofdletters, leestekens, accenten en emoji tellen niet. Bij twijfel = afmelden
+// (nooit meer een bericht is de veilige kant); een gewone vraag zonder zo'n zinsdeel telt niet.
+// Zelfstandige naamwoorden voor "berichten" en "reclame".
+const MSG_NOUN = String.raw`(?:bericht\w*|whatsapp\w*|apps|appjes?|reclame\w*|spam\w*|marketing|melding\w*|nieuwsbrie\w*|sms\w*|mail\w*|aanbieding\w*|notificatie\w*)`;
+// Werkwoorden voor "berichten sturen / contact opnemen".
+const MSG_VERB = String.raw`(?:stuur\w*|sturen|verstuur\w*|app|appen|appt|contacteer\w*|contacteren|benader\w*|lastig\w*|ontvang\w*|bellen|bel|mailen|mail|berichten|sms|sms(?:en|t)|whatsappen)`;
+const W = String.raw`(?:\s+\w+)`; // één los woord ertussen
+const OPT_OUT_PATTERNS = [
+  // Nederlands
+  /\bstop(?!contact)\w*/, // stop, stoppen, stopt, stopzetten (niet: stopcontact)
+  /\bafmeld\w*/, new RegExp(String.raw`\bmeld\b${W}{0,2}\s+af\b`), // afmelden, "meld me af", "hoe meld ik me af"
+  /\buitschrijv\w*/, new RegExp(String.raw`\bschrijf\b${W}{0,2}\s+uit\b`),
+  /\bspam\w*/, new RegExp(String.raw`\bgeen${W}?\s+(?:reclame\w*|marketing|nieuwsbrie\w*|aanbieding\w*)`),
+  // "geen berichten meer", "geen whatsapp-berichten van jullie meer"
+  new RegExp(String.raw`\bgeen${W}{0,2}\s+${MSG_NOUN}\b${W}{0,3}\s+meer\b`),
+  // "ik wil geen berichten", "hoef geen appjes"
+  new RegExp(String.raw`\b(?:wil|wilt|willen|hoef|hoeft|hoeven)\b${W}{0,3}\s+geen${W}?\s+${MSG_NOUN}`),
+  // "ik wil dit niet meer", "hoef geen korting meer"
+  new RegExp(String.raw`\b(?:wil|wilt|willen|hoef|hoeft|hoeven)\b${W}{0,3}\s+(?:niet|geen)\b${W}{0,2}\s+meer\b`),
+  // "stuur me niet meer", "niet meer appen", "wil dit niet meer ontvangen"
+  new RegExp(String.raw`\b${MSG_VERB}\b${W}{0,4}\s+niet\s+meer\b`),
+  new RegExp(String.raw`\bniet\s+meer\b${W}{0,3}\s+${MSG_VERB}\b`),
+  /\bgeen\s+interesse\b/, /\bniet\s+(?:meer\s+)?geinteresseerd\b/,
+  /\blaat\s+(?:me|mij)\s+(?:met\s+rust|los)\b/, /\b(?:hou|houd)\s+(?:(?:er|ermee|mee|nou|nu|eens|toch)\s+){0,4}op\b/, /\bophouden\b/,
+  /\b(?:haal|verwijder)\w*\s+(?:me|mij|mijn\s+(?:nummer|telefoonnummer|gegevens))\b/,
+  /\bblokkeer\w*|\bblokkeren\b/,
+  // Engels
+  /\bunsub\w*/, /\bopt\s*out\b/, /\bnot\s+interested\b/, /\bremove\s+me\b/, /\bleave\s+me\s+alone\b/,
+  /\bno\s+more\s+(?:\w+\s+)?(?:message|text|whatsapp|spam|ads|marketing|notification)\w*/,
+  /\b(?:don\s?t|do\s+not|never)\s+(?:\w+\s+)?(?:message|text|contact|whatsapp|send|write|bother|spam)\w*/,
+  // Duits en Pools (voor als er later landen bij komen)
+  /\babmeld\w*/, /\bkeine\s+(?:\w+\s+)?(?:nachricht\w*|werbung|whatsapp\w*|spam)/, /\bnicht\s+mehr\s+(?:schreib|kontakt|send)\w*/,
+  /\bwypisz\w*/, /\bnie\s+chce\b/,
 ];
+// Korte berichten (hooguit 4 woorden) met "geen berichten", "no more" e.d. zijn altijd een afmelding.
+const SHORT_OPT_OUT = new RegExp(String.raw`^(?:\w+\s+)?(?:geen${W}?\s+${MSG_NOUN}|no\s+more|geen\s+meer)\b`);
+
+function normalizeText(text) {
+  return String(text)
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "") // accenten weg: "geïnteresseerd" → "geinteresseerd", "chcę" → "chce"
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ") // leestekens, emoji en apostrofs worden spatie: "don't" → "don t"
+    .trim();
+}
 
 function isOptOutText(text) {
   if (!text) return false;
-  const t = String(text).toLowerCase().replace(/[.!?,]/g, "").replace(/\s+/g, " ").trim();
-  return OPT_OUT_TEXTS.includes(t);
+  const t = normalizeText(text);
+  if (!t) return false;
+  // "S.T.O.P" of "s t o p": letters aan elkaar ook nog eens bekijken.
+  const glued = t.replace(/ /g, "");
+  if (["stop", "afmelden", "uitschrijven", "unsubscribe"].includes(glued)) return true;
+  if (t.split(" ").length <= 4 && SHORT_OPT_OUT.test(t)) return true;
+  return OPT_OUT_PATTERNS.some((re) => re.test(t));
+}
+
+// Alle tekst die een klant kan sturen: gewoon bericht, knoptekst, keuze uit een lijst, of bijschrift bij een foto.
+function messageText(msg) {
+  return [
+    msg.text?.body,
+    msg.button?.text,
+    msg.interactive?.button_reply?.title,
+    msg.interactive?.list_reply?.title,
+    msg.image?.caption,
+    msg.video?.caption,
+    msg.document?.caption,
+  ].filter(Boolean).join(" \n ");
 }
 
 // Klopt de handtekening van Meta? (HMAC-SHA256 over de ruwe body met het App Secret)
@@ -498,13 +569,10 @@ async function handleWebhook(body) {
         const from = String(msg.from || "").replace(/\D/g, "");
         if (!from) continue;
         let source = null;
-        if (msg.type === "button") {
-          if (msg.button?.payload === OPT_OUT_PAYLOAD || isOptOutText(msg.button?.text)) source = "knop";
-        } else if (msg.type === "interactive") {
-          const btn = msg.interactive?.button_reply;
-          if (btn?.id === OPT_OUT_PAYLOAD || isOptOutText(btn?.title)) source = "knop";
-        } else if (msg.type === "text" && isOptOutText(msg.text?.body)) {
-          source = "tekst";
+        if (msg.button?.payload === OPT_OUT_PAYLOAD || msg.interactive?.button_reply?.id === OPT_OUT_PAYLOAD) {
+          source = "knop";
+        } else if (isOptOutText(messageText(msg))) {
+          source = msg.type === "button" || msg.type === "interactive" ? "knop" : "tekst";
         }
         if (source) {
           await db.addOptOut(from, maskPhone(from), source);
@@ -599,7 +667,7 @@ async function doRun({ dryRun = false } = {}) {
   // (wat dan ook), dan stopt de run vóór het volgende bericht; de volgende run gebruikt de nieuwe.
   const fingerprint = JSON.stringify(mergeSettings(s));
   const out = {
-    sent: 0, failed: 0, checkouts: 0, withDiscount: 0, withoutDiscount: 0,
+    sent: 0, failed: 0, unknown: 0, checkouts: 0, withDiscount: 0, withoutDiscount: 0,
     skipped: { country: 0, phone: 0, optOut: 0, noConsent: 0, test: 0, ordered: 0, cooldown: 0, discount: 0, old: 0, tooSoon: 0, stopped: 0 },
     dryRun, planned: [],
   };
@@ -735,8 +803,14 @@ async function doRun({ dryRun = false } = {}) {
         if (discount) out.withDiscount++;
         else out.withoutDiscount++;
         console.log(`  ✓ ${template} [${metaLang}] → ${maskPhone(phone)} (${c.name}, herinnering ${r.n})`);
+      } else if (res.unclear) {
+        // Onduidelijk (bv. antwoord weggevallen): misschien is het bericht wél aangekomen. Telt dus
+        // mee voor de afkoelperiode van het nummer en wordt nooit opnieuw geprobeerd.
+        await db.markUnknown(c.id, r.n, `${res.error.code ?? "?"}: ${res.error.message}`);
+        out.unknown++;
+        console.error(`  ? ${template} → ${maskPhone(phone)}: onduidelijk (${res.error.message}), telt als verstuurd`);
       } else {
-        // Mislukt = niet opnieuw proberen (anders elke 5 minuten weer). Staat in het dashboard.
+        // Duidelijk afgewezen door Meta = niet afgeleverd. Niet opnieuw proberen (anders elke 5 minuten weer).
         await db.markFailed(c.id, r.n, `${res.error.code ?? "?"}: ${res.error.message}`);
         out.failed++;
         console.error(`  ✗ ${template} → ${maskPhone(phone)}: ${res.error.code ?? "?"} ${res.error.message}`);
@@ -748,7 +822,7 @@ async function doRun({ dryRun = false } = {}) {
   }
   const sk = out.skipped;
   console.log(
-    `[run ${new Date().toISOString()}]${dryRun ? " PROEF" : ""} ${out.checkouts} checkouts · ${out.sent} verstuurd (${out.withDiscount} met korting) · ${out.failed} mislukt · overgeslagen: ${JSON.stringify(sk)}`
+    `[run ${new Date().toISOString()}]${dryRun ? " PROEF" : ""} ${out.checkouts} checkouts · ${out.sent} verstuurd (${out.withDiscount} met korting) · ${out.failed} mislukt · ${out.unknown} onduidelijk · overgeslagen: ${JSON.stringify(sk)}`
   );
   return out;
 }
@@ -768,5 +842,6 @@ module.exports = {
   discountUrl,
   percentText,
   OPT_OUT_PAYLOAD,
+  isOptOutText,
   _setTestHooks,
 };
