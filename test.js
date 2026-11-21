@@ -731,3 +731,104 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
   ];
   for (const u of world.calls) assert.ok(allowed.includes(u), u);
 });
+
+// ---------- setup-meta (nummer registreren, templates) ----------
+{
+  const { registerNumber, ensureTemplates, TEMPLATES } = require("./setup-meta");
+  const fakeFetch = (routes, calls) => async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || "GET", body: opts.body ? JSON.parse(opts.body) : null });
+    const key = Object.keys(routes).find((k) => url.includes(k) && (routes[k].method || "GET") === (opts.method || "GET"));
+    const r = key ? routes[key] : { status: 404, json: { error: "x" } };
+    return { ok: (r.status || 200) < 400, status: r.status || 200, text: async () => JSON.stringify(r.json || {}) };
+  };
+  const quiet = () => {};
+
+  test("setup-meta: registreren overgeslagen zonder pincode", async () => {
+    const calls = [];
+    const r = await registerNumber({ META_TOKEN: "t", META_PHONE_ID: "1" }, fakeFetch({}, calls), quiet);
+    assert.equal(r.skipped, "geen META_REGISTER_PIN");
+    assert.equal(calls.length, 0);
+  });
+
+  test("setup-meta: al verbonden nummer niet opnieuw registreren", async () => {
+    const calls = [];
+    const r = await registerNumber(
+      { META_TOKEN: "t", META_PHONE_ID: "1", META_REGISTER_PIN: "123456" },
+      fakeFetch({ "1?fields=": { json: { platform_type: "CLOUD_API", status: "CONNECTED" } } }, calls),
+      quiet
+    );
+    assert.equal(r.skipped, "al verbonden");
+    assert.ok(!calls.some((c) => c.url.includes("/register")));
+  });
+
+  test("setup-meta: nieuw nummer wordt geregistreerd met pincode", async () => {
+    const calls = [];
+    const r = await registerNumber(
+      { META_TOKEN: "t", META_PHONE_ID: "1", META_REGISTER_PIN: "123456" },
+      fakeFetch({ "1?fields=": { json: { platform_type: "NOT_APPLICABLE", status: "PENDING" } }, "1/register": { method: "POST", json: { success: true } } }, calls),
+      quiet
+    );
+    assert.equal(r.ok, true);
+    const reg = calls.find((c) => c.url.includes("/register"));
+    assert.deepEqual(reg.body, { messaging_product: "whatsapp", pin: "123456" });
+  });
+
+  test("setup-meta: alleen ontbrekende templates worden ingediend", async () => {
+    const calls = [];
+    const routes = {
+      "message_templates?name=drivemax_winkelwagen_korting": { json: { data: [{ name: "drivemax_winkelwagen_korting", language: "nl", status: "APPROVED" }] } },
+      "message_templates?name=drivemax_winkelwagen&": { json: { data: [] } },
+      "/message_templates": { method: "POST", json: { id: "9", status: "PENDING" } },
+    };
+    const r = await ensureTemplates({ META_TOKEN: "t", META_WABA_ID: "w" }, fakeFetch(routes, calls), quiet);
+    assert.deepEqual(r.existing, ["drivemax_winkelwagen_korting"]);
+    assert.deepEqual(r.created, ["drivemax_winkelwagen"]);
+    const posts = calls.filter((c) => c.method === "POST");
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].body.name, "drivemax_winkelwagen");
+    assert.equal(TEMPLATES.length, 2);
+  });
+}
+
+{
+  const { registerNumber, ensureTemplates, scrub } = require("./setup-meta");
+  test("setup-meta: geen registratie als de status onbekend is", async () => {
+    const calls = [];
+    const fetchFn = async (url, opts = {}) => {
+      calls.push({ url, method: opts.method || "GET" });
+      return { ok: false, status: 500, text: async () => "boom" };
+    };
+    const r = await registerNumber({ META_TOKEN: "t", META_PHONE_ID: "1", META_REGISTER_PIN: "123456" }, fetchFn, () => {});
+    assert.equal(r.skipped, "status onbekend");
+    assert.ok(!calls.some((c) => c.url.includes("/register")));
+  });
+
+  test("setup-meta: geen token of pin in de log, ook als Meta ze terugstuurt", async () => {
+    const lines = [];
+    const env = { META_TOKEN: "geheim-token-123", META_PHONE_ID: "1", META_REGISTER_PIN: "654321", META_WABA_ID: "w" };
+    const fetchFn = async (url) => {
+      if (url.includes("?fields=")) return { ok: true, status: 200, text: async () => JSON.stringify({ status: "PENDING" }) };
+      return { ok: false, status: 400, text: async () => JSON.stringify({ error: { code: 100, message: "token geheim-token-123 pin 654321" } }) };
+    };
+    await registerNumber(env, fetchFn, (l) => lines.push(l));
+    await ensureTemplates(env, fetchFn, (l) => lines.push(l));
+    const all = lines.join("\n");
+    assert.ok(!all.includes("geheim-token-123") && !all.includes("654321"), all);
+    assert.equal(scrub("x geheim-token-123 y 654321", env), "x *** y ***");
+  });
+}
+
+{
+  const { registerNumber } = require("./setup-meta");
+  for (const [naam, body] of [["lege json", {}], ["CONNECTED zonder platform", { status: "CONNECTED" }]]) {
+    test(`setup-meta: geen registratie bij ${naam}`, async () => {
+      const calls = [];
+      const fetchFn = async (url, opts = {}) => {
+        calls.push({ url, method: opts.method || "GET" });
+        return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+      };
+      await registerNumber({ META_TOKEN: "t", META_PHONE_ID: "1", META_REGISTER_PIN: "123456" }, fetchFn, () => {});
+      assert.ok(!calls.some((c) => c.url.includes("/register")));
+    });
+  }
+}

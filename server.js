@@ -215,6 +215,12 @@ const PORT = process.env.PORT || 3000;
   );
   app.listen(PORT, () => console.log(`Drivemax Recovery live op poort ${PORT}`));
   subscribeAppToWaba().catch((e) => console.error("WABA-koppeling mislukt:", e.message));
+  // Eenmalige Meta-instellingen (nummer registreren, ontbrekende templates indienen); idempotent.
+  const { registerNumber, ensureTemplates, scrub } = require("./setup-meta");
+  registerNumber()
+    .catch((e) => console.error("Nummer registreren mislukt:", scrub(e.message)))
+    .then(() => ensureTemplates())
+    .catch((e) => console.error("Templates indienen mislukt:", scrub(e.message)));
 })();
 
 // Meta stuurt webhooks (afmeldingen, mislukte berichten) van een WhatsApp-account alleen naar
