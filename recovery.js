@@ -10,17 +10,25 @@
  * - afmeldingen respecteren (knop, getypte afmeldzin zoals "stop" of "geen berichten meer",
  *   of WhatsApp-instelling van de klant); bij twijfel = afmelden
  * - onduidelijk verzendresultaat = telt als verstuurd (afkoelperiode), nooit opnieuw proberen
+ * - berichten van klanten opslaan (dashboard "Berichten") met een mail-seintje, en binnen
+ *   24 uur na hun laatste bericht een gewoon antwoord terugsturen
  */
 const crypto = require("crypto");
 const { allowedCountries, mergeSettings } = require("./settings");
+const {
+  inboundText, receivedAt, replyWindow, cleanText, oneLine, scrubLog, scrubSecrets, NO_WINDOW_TYPES, MAX_REPLY,
+} = require("./inbox");
 
 // ---------- Afhankelijkheden (in de tests vervangen) ----------
 
 let dbImpl = null;
 const getDb = () => dbImpl || (dbImpl = require("./db"));
+let notifyImpl = null;
+const getNotify = () => notifyImpl || (notifyImpl = require("./notify"));
 let sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function _setTestHooks(h = {}) {
   if (h.db) dbImpl = h.db;
+  if (h.notify) notifyImpl = h.notify;
   if (h.sleep) sleep = h.sleep;
   shopifyTokenCache = { token: null, exp: 0 };
   discountCache.clear();
@@ -426,7 +434,6 @@ const OPT_OUT_PAYLOAD = "OPTOUT";
 const META_MARKETING_STOPPED = 131050;
 
 async function sendTemplate(phone, templateName, metaLang, bodyParams, { linkCode, optOutButton }) {
-  const c = cfg();
   const components = [
     { type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) },
     // Knop 0 = linkknop "Naar mijn winkelwagen"; alleen het laatste stuk van de URL is variabel.
@@ -436,19 +443,37 @@ async function sendTemplate(phone, templateName, metaLang, bodyParams, { linkCod
     // Knop 1 = afmeldknop "Geen berichten meer". Vaste payload, zodat de webhook niet op tekst hoeft te matchen.
     components.push({ type: "button", sub_type: "quick_reply", index: "1", parameters: [{ type: "payload", payload: OPT_OUT_PAYLOAD }] });
   }
+  return postMessage({
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: phone,
+    type: "template",
+    template: { name: templateName, language: { code: metaLang }, components },
+  });
+}
+
+// Gewoon tekstbericht (antwoord aan een klant). Mag van Meta alleen binnen 24 uur na het laatste
+// bericht van die klant; dat controleert replyToCustomer vóór het versturen.
+async function sendText(phone, text) {
+  return postMessage({
+    messaging_product: "whatsapp",
+    recipient_type: "individual",
+    to: phone,
+    type: "text",
+    text: { preview_url: false, body: text },
+  });
+}
+
+// Eén bericht naar de Cloud API. Geeft { ok, id } of { ok: false, unclear, error }.
+async function postMessage(payload) {
+  const c = cfg();
   let json = {};
   let status = 0;
   try {
     const res = await fetch(`https://graph.facebook.com/${c.metaVersion}/${c.metaPhoneId}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${c.metaToken}` },
-      body: JSON.stringify({
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to: phone,
-        type: "template",
-        template: { name: templateName, language: { code: metaLang }, components },
-      }),
+      body: JSON.stringify(payload),
       // Blijft Meta hangen, dan niet de hele run (en het slot) vasthouden. Telt als onduidelijk.
       signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
     });
@@ -567,15 +592,42 @@ function verifySignature(rawBody, header, secret) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// Naam die de klant zelf in WhatsApp gebruikt (value.contacts), als Meta die meestuurt.
+function profileNameFor(contacts, from) {
+  const list = Array.isArray(contacts) ? contacts : [];
+  const hit = list.find((x) => String(x?.wa_id || "").replace(/\D/g, "") === from) || (list.length === 1 && !list[0]?.wa_id ? list[0] : null);
+  return oneLine(hit?.profile?.name || "", 80) || null;
+}
+
+// Zonder id van Meta (zou niet moeten voorkomen) toch een vaste sleutel, zodat een herhaling niet dubbel komt.
+function inboundId(msg, from) {
+  if (msg.id) return String(msg.id).slice(0, 200);
+  const h = crypto.createHash("sha256").update(JSON.stringify([from, msg.timestamp, msg.type, messageText(msg)])).digest("hex");
+  return "geen-id:" + h;
+}
+
+// Mail-seintje starten zonder erop te wachten. Mislukt het, dan alleen een regel in de log:
+// het bericht staat al in de database en Meta krijgt gewoon 200.
+function startMail(info) {
+  return Promise.resolve()
+    .then(() => getNotify().notifyInbound(info))
+    .catch((e) => {
+      console.error(`  ✉ mail-seintje mislukt voor ${maskPhone(info.phone)}: ${scrubLog(e && e.message)}`);
+      return { sent: false, reason: "fout" };
+    });
+}
+
 async function handleWebhook(body) {
   const db = getDb();
   let optOuts = 0;
   let failed = 0;
+  let saved = 0;
+  const mails = [];
   for (const entry of body?.entry || []) {
     for (const change of entry?.changes || []) {
       const value = change?.value || {};
 
-      // 1) Berichten van klanten: afmeldknop of getypte "stop".
+      // 1) Berichten van klanten: afmeldknop of getypte "stop", en elk bericht opslaan voor het dashboard.
       for (const msg of value.messages || []) {
         const from = String(msg.from || "").replace(/\D/g, "");
         if (!from) continue;
@@ -589,6 +641,33 @@ async function handleWebhook(body) {
           await db.addOptOut(from, maskPhone(from), source);
           console.log(`  ⊘ afgemeld via ${source}: ${maskPhone(from)}`);
           optOuts++;
+        }
+
+        // Opslaan ná de afmelding. Lukt opslaan niet, dan 500 en stuurt Meta alles opnieuw;
+        // de afmelding nog eens opslaan kan geen kwaad, en een bericht komt er maar één keer in (wa_message_id).
+        const at = receivedAt(msg);
+        const type = oneLine(msg.type || "onbekend", 30);
+        const text = inboundText(msg);
+        const profileName = profileNameFor(value.contacts, from);
+        // Op de afmeldknop getikt, of alleen een duimpje/systeemmelding: hoeft niemand meer te lezen.
+        const autoRead = source === "knop" || NO_WINDOW_TYPES.includes(type);
+        const res = await db.saveInbound({
+          waMessageId: inboundId(msg, from), phone: from, phoneMasked: maskPhone(from), phoneHash: hashPhone(from),
+          profileName, type, text, isOptOut: !!source, receivedAt: at.toISOString(),
+          readAt: autoRead ? at.toISOString() : null, contextId: msg.context?.id ? String(msg.context.id) : null,
+        });
+        if (!res?.isNew) {
+          console.log(`  ✉ bericht van ${maskPhone(from)} was er al (dubbel van Meta), overgeslagen`);
+          continue;
+        }
+        saved++;
+        console.log(`  ✉ bericht van ${maskPhone(from)} opgeslagen (${type}${source ? ", afmelding" : ""})`);
+        // Seintje alleen bij een echt bericht: niet bij een afmelding, duimpje of systeemmelding.
+        if (!source && !NO_WINDOW_TYPES.includes(type)) {
+          mails.push(startMail({
+            phone: from, profileName, text, receivedAt: at.toISOString(),
+            checkoutName: res.checkoutName || null, product: res.product || null,
+          }));
         }
       }
 
@@ -615,7 +694,7 @@ async function handleWebhook(body) {
       }
     }
   }
-  return { optOuts, failed };
+  return { optOuts, failed, saved, mails };
 }
 
 // Wat de webhook-route antwoordt. Eerst opslaan, pas dan 200: lukt opslaan niet, dan 500
@@ -630,6 +709,71 @@ async function webhookStatus(rawBody, header, body, secret) {
     console.error("Webhook-fout (Meta probeert opnieuw):", e.message);
     return 500;
   }
+}
+
+// ---------- Antwoorden vanuit het dashboard ----------
+
+const REPLY_WINDOW_CLOSED = "Meer dan 24 uur geleden: bel of mail de klant";
+const META_OUTSIDE_WINDOW = 131047; // Meta: "Re-engagement message" = buiten het 24-uursvenster
+
+/**
+ * Gewoon tekstbericht aan een klant die ons zelf een bericht stuurde. Alleen binnen 24 uur na het
+ * laatste bericht van die klant (regel van Meta). Testmodus en de hoofdschakelaar tellen hier niet:
+ * het is altijd een antwoord aan iemand die zelf appte. Ook een afgemeld nummer mag een antwoord
+ * op een eigen vraag krijgen (afmelden gaat over de herinneringen).
+ * seenUpTo = hoogste bericht-id dat in het dashboard te zien was: alleen die berichten tellen daarna
+ * als beantwoord (een vraag die tijdens het versturen binnenkomt blijft ongelezen).
+ * Geeft { status, ok?, error?, windowClosed?, unclear?, duplicate?, retryable? } (status = HTTP-code).
+ * retryable = zeker niet verstuurd, opnieuw proberen mag. Zonder retryable: niet blind opnieuw.
+ */
+async function replyToCustomer({ phone, text, clientId, sentBy, seenUpTo } = {}) {
+  const db = getDb();
+  const to = String(phone || "").replace(/\D/g, "");
+  if (!/^\d{8,15}$/.test(to)) return { status: 400, retryable: true, error: "Ongeldig nummer" };
+  const body = cleanText(text, MAX_REPLY + 1);
+  if (!body) return { status: 400, retryable: true, error: "Het antwoord is leeg" };
+  if (body.length > MAX_REPLY) return { status: 400, retryable: true, error: `Het antwoord is te lang (hooguit ${MAX_REPLY} tekens)` };
+  const cid = /^[A-Za-z0-9_-]{8,64}$/.test(String(clientId || "")) ? String(clientId) : crypto.randomUUID();
+  const c = cfg();
+  if (!c.metaPhoneId || !c.metaToken) return { status: 503, retryable: true, error: "META_PHONE_ID of META_TOKEN ontbreekt in Railway" };
+
+  const last = await db.lastInboundAt(to, NO_WINDOW_TYPES);
+  if (!last) return { status: 404, retryable: true, error: "Van dit nummer kwam geen bericht binnen; antwoorden kan alleen op een klantbericht" };
+  if (!replyWindow(last).open) return { status: 409, retryable: true, error: REPLY_WINDOW_CLOSED, windowClosed: true };
+
+  // Grens vóór het versturen vastleggen: wat daarna binnenkomt, is niet beantwoord.
+  const maxId = await db.maxInboundId(to);
+  const seen = Number.isInteger(Number(seenUpTo)) && Number(seenUpTo) > 0 ? Math.min(Number(seenUpTo), maxId) : maxId;
+
+  // Eerst vastleggen, dan versturen: een dubbelklik (zelfde clientId) gaat er maar één keer uit.
+  const id = await db.claimReply({ clientId: cid, phone: to, phoneMasked: maskPhone(to), text: body, sentBy: sentBy || null });
+  if (!id) return { status: 409, error: "Dit antwoord is al eens verstuurd (kijk in het gesprek); het gaat niet nog een keer", duplicate: true };
+
+  const res = await sendText(to, body);
+  if (res.ok) {
+    // Verstuurd is verstuurd: gaat het bijwerken van de database daarna mis, dan toch "ok" (anders
+    // denkt het dashboard dat het mislukte en stuurt iemand het nog een keer).
+    try {
+      await db.finishReply(id, { status: "sent", waMessageId: res.id });
+      await db.markInboundReplied(to, seen);
+    } catch (e) {
+      console.error(`  ↩ antwoord naar ${maskPhone(to)} verstuurd, maar opslaan van de status mislukte: ${scrubLog(e && e.message)}`);
+    }
+    console.log(`  ↩ antwoord verstuurd naar ${maskPhone(to)}`);
+    return { status: 200, ok: true, id };
+  }
+  const err = scrubSecrets(`${res.error.code ?? "?"}: ${res.error.message}`);
+  if (res.unclear) {
+    await db.finishReply(id, { status: "unknown", error: err });
+    console.error(`  ↩ antwoord naar ${maskPhone(to)}: onduidelijk (${scrubLog(res.error.message)})`);
+    return { status: 502, unclear: true, error: "Onduidelijk antwoord van Meta: misschien is het bericht wél aangekomen. Niet zomaar opnieuw versturen." };
+  }
+  await db.finishReply(id, { status: "failed", error: err });
+  console.error(`  ↩ antwoord naar ${maskPhone(to)} geweigerd: ${scrubLog(err)}`);
+  if (Number(res.error.code) === META_OUTSIDE_WINDOW) {
+    return { status: 409, retryable: true, windowClosed: true, error: `${REPLY_WINDOW_CLOSED} (Meta zegt: buiten de 24 uur)` };
+  }
+  return { status: 502, retryable: true, error: `Meta weigerde het bericht: ${err}` };
 }
 
 // ---------- Hoofd-run (elke 5 min via cron) ----------
@@ -846,6 +990,8 @@ module.exports = {
   getDiscountInfo,
   handleWebhook,
   webhookStatus,
+  replyToCustomer,
+  REPLY_WINDOW_CLOSED,
   verifySignature,
   missingConfig,
   getLastRun,
