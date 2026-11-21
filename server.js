@@ -174,4 +174,25 @@ const PORT = process.env.PORT || 3000;
     { timezone: "Europe/Amsterdam" }
   );
   app.listen(PORT, () => console.log(`Drivemax Recovery live op poort ${PORT}`));
+  subscribeAppToWaba().catch((e) => console.error("WABA-koppeling mislukt:", e.message));
 })();
+
+// Meta stuurt webhooks (afmeldingen, mislukte berichten) van een WhatsApp-account alleen naar
+// apps die op dat account geabonneerd zijn. Dat doet de app hier zelf met zijn eigen token,
+// zodat niemand het token buiten Railway hoeft te gebruiken. Herhalen kan geen kwaad.
+async function subscribeAppToWaba() {
+  const waba = process.env.META_WABA_ID;
+  const token = process.env.META_TOKEN;
+  if (!waba || !token) {
+    console.log("WABA-koppeling overgeslagen: META_WABA_ID of META_TOKEN ontbreekt.");
+    return;
+  }
+  const version = process.env.META_API_VERSION || "v26.0";
+  const res = await fetch(`https://graph.facebook.com/${version}/${encodeURIComponent(waba)}/subscribed_apps`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const body = await res.text();
+  if (!res.ok) throw new Error(`Meta ${res.status}: ${body.slice(0, 300)}`);
+  console.log("WABA-koppeling gelukt:", body.slice(0, 200));
+}

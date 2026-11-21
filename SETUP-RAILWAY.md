@@ -190,6 +190,7 @@ Variables in Railway:
 | `SHOPIFY_CLIENT_ID` | Stijn | uit Dev Dashboard |
 | `SHOPIFY_CLIENT_SECRET` | Stijn | uit Dev Dashboard |
 | `META_PHONE_ID` | Claude | Phone number ID van het bestaande nummer |
+| `META_WABA_ID` | Claude | `1563192401528762`; bij de start abonneert de app zich zelf op de webhooks van dit WhatsApp-account (`subscribed_apps`) |
 | `META_TOKEN` | Stijn | system user token |
 | `META_APP_SECRET` | Stijn | App Secret van de Meta-app (verplicht) |
 | `META_VERIFY_TOKEN` | Stijn | zelf verzonnen tekst |
