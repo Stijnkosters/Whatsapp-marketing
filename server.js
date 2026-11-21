@@ -16,7 +16,7 @@ const { sanitizeSettings, allowedCountries } = require("./settings");
 const {
   runRecovery, getRecovered, getDiscountInfo, webhookStatus, missingConfig, getLastRun, normalizePhone, replyToCustomer,
 } = require("./recovery");
-const { groupConversations } = require("./inbox");
+const { groupConversations, scrubLog } = require("./inbox");
 const { mailStatus, sendTestMail } = require("./notify");
 
 const app = express();
@@ -209,26 +209,28 @@ app.get("/api/messages", async (req, res) => {
   try {
     const inbox = await db.getInbox();
     res.json({
-      conversations: groupConversations(inbox.inbound, inbox.replies, new Set(inbox.optedOut)),
+      conversations: groupConversations(inbox.inbound, inbox.replies, new Set(inbox.optedOut), { counts: inbox.counts }),
       unread: inbox.unread,
       mail: mailStatus(),
       now: new Date().toISOString(),
     });
   } catch (e) {
-    console.error("Berichten laden mislukt:", e.message);
+    console.error("Berichten laden mislukt:", scrubLog(e.message));
     res.status(500).json({ error: "Berichten laden mislukt" });
   }
 });
 
-// Alle berichten van één nummer op gelezen.
+// Berichten van één nummer op gelezen, tot en met het laatste bericht dat in beeld was (upToId).
 app.post("/api/messages/read", async (req, res) => {
   const phone = phoneParam(req.body?.phone);
+  const upToId = Number(req.body?.upToId);
   if (!phone) return res.status(400).json({ error: "Ongeldig nummer" });
+  if (!Number.isInteger(upToId) || upToId < 1) return res.status(400).json({ error: "Ongeldig bericht-id" });
   try {
-    const n = await db.markInboundRead(phone);
+    const n = await db.markInboundRead(phone, upToId);
     res.json({ ok: true, marked: n });
   } catch (e) {
-    console.error("Gelezen zetten mislukt:", e.message);
+    console.error("Gelezen zetten mislukt:", scrubLog(e.message));
     res.status(500).json({ error: "Gelezen zetten mislukt" });
   }
 });
@@ -238,11 +240,13 @@ app.post("/api/messages/reply", async (req, res) => {
   try {
     const r = await replyToCustomer({
       phone: req.body?.phone, text: req.body?.text, clientId: req.body?.clientId, sentBy: req.adminUser,
+      seenUpTo: req.body?.seenUpTo,
     });
     res.status(r.status).json(r);
   } catch (e) {
-    console.error("Antwoord versturen mislukt:", e.message);
-    res.status(500).json({ error: "Antwoord versturen mislukt" });
+    // Onbekend of het bericht al weg is: het dashboard houdt dezelfde sleutel, dus nooit dubbel.
+    console.error("Antwoord versturen mislukt:", scrubLog(e.message));
+    res.status(500).json({ unclear: true, error: "Er ging iets mis; misschien is het antwoord wél verstuurd. Kijk eerst in het gesprek." });
   }
 });
 

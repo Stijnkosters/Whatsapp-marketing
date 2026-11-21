@@ -4,22 +4,26 @@
  * Ontbreekt er iets, dan gaat er geen mail en is er geen fout (alleen een regel in de log).
  * Deze module gooit NOOIT een fout naar de webhook: een mislukte mail mag het opslaan niet raken.
  */
-const { oneLine, cleanText } = require("./inbox");
+const { oneLine, cleanText, scrubLog } = require("./inbox");
 
 const DEFAULT_TO = "info@drivemax.nl";
 const REQUIRED = ["SMTP_HOST", "SMTP_USER", "SMTP_PASS"];
-// Tegen een stortvloed (iemand die honderd berichten stuurt): hooguit zoveel mails per uur.
-const MAX_PER_HOUR = 60;
-const MAX_PER_PHONE_PER_HOUR = 10;
+// Alleen tegen een stortvloed (iemand die honderden berichten stuurt): Gmail laat een account maar
+// een beperkt aantal mails per dag versturen, en daarboven kan info@drivemax.nl een dag lang niets meer
+// versturen. Normaal komt Drivemax hier nooit bij (CK: ±150 berichten in 2,5 maand). Wordt het plafond
+// toch geraakt, dan gaat er één waarschuwingsmail en staan alle berichten gewoon in het dashboard.
+const MAX_PER_HOUR = 100;
 
 let createTransport = null; // in de tests vervangen
 let transportCache = { key: null, transport: null };
-let sentLog = []; // [{ at, phone }] van het laatste uur
+let sentLog = []; // tijdstippen (ms) van mails in het laatste uur
+let warnedAt = 0; // wanneer de laatste waarschuwingsmail over het plafond ging
 
 function _setTestHooks(h = {}) {
   if ("createTransport" in h) createTransport = h.createTransport;
   transportCache = { key: null, transport: null };
   sentLog = [];
+  warnedAt = 0;
 }
 
 const validEmail = (s) => /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[^\s@<>,;"]+$/.test(s);
@@ -65,15 +69,13 @@ function getTransport(c) {
   return transport;
 }
 
-function underLimit(phone, now = Date.now()) {
-  sentLog = sentLog.filter((x) => now - x.at < 3600000);
-  if (sentLog.length >= MAX_PER_HOUR) return false;
-  if (sentLog.filter((x) => x.phone === phone).length >= MAX_PER_PHONE_PER_HOUR) return false;
-  return true;
+function underLimit(now = Date.now()) {
+  sentLog = sentLog.filter((at) => now - at < 3600000);
+  return sentLog.length < MAX_PER_HOUR;
 }
 
-// Foutsoort + korte tekst van de mailserver (bv. "EAUTH: Invalid login: 535 ..."); nooit wachtwoord of nummer.
-const errText = (e) => String((e && (e.code ? `${e.code}: ${e.message}` : e.message)) || e).replace(/\s+/g, " ").slice(0, 200);
+// Foutsoort + korte tekst van de mailserver (bv. "EAUTH: Invalid login: 535 ..."), zonder geheimen of nummers.
+const errText = (e) => scrubLog((e && (e.code ? `${e.code}: ${e.message}` : e.message)) || e);
 const masked = (d) => (d ? String(d).slice(0, 4) + "•••" + String(d).slice(-3) : "?");
 const fmtTime = (d) => new Date(d).toLocaleString("nl-NL", { timeZone: "Europe/Amsterdam", dateStyle: "short", timeStyle: "short" });
 
@@ -110,13 +112,21 @@ async function notifyInbound(m) {
       console.log(`  ✉ geen mail-seintje (uit: ${c.missing.join(", ")}) voor bericht van ${masked(m.phone)}`);
       return { sent: false, reason: "uit" };
     }
-    if (!underLimit(m.phone)) {
-      console.error(`  ✉ mail-seintje overgeslagen (te veel mails dit uur) voor ${masked(m.phone)}`);
+    const dashboardUrl = (process.env.PUBLIC_URL || "https://go.drivemax.nl").replace(/\/+$/, "");
+    if (!underLimit()) {
+      console.error(`  ✉ mail-seintje overgeslagen (meer dan ${MAX_PER_HOUR} mails dit uur) voor ${masked(m.phone)}; bericht staat in het dashboard`);
+      if (Date.now() - warnedAt > 3600000) {
+        warnedAt = Date.now();
+        await getTransport(c).sendMail({
+          from: { name: "Drivemax WhatsApp", address: c.from }, to: c.to,
+          subject: "WhatsApp: veel berichten, seintjes even gepauzeerd",
+          text: `Er kwamen dit uur meer dan ${MAX_PER_HOUR} WhatsApp-berichten binnen. Om de mailbox te beschermen gaan er even geen losse seintjes; zodra het rustiger is (binnen een uur) komen ze weer.\nAlle berichten staan in het dashboard: ${dashboardUrl}`,
+        });
+      }
       return { sent: false, reason: "limiet" };
     }
-    const dashboardUrl = (process.env.PUBLIC_URL || "https://go.drivemax.nl").replace(/\/+$/, "");
     const { subject, text } = buildInboundMail(m, dashboardUrl);
-    sentLog.push({ at: Date.now(), phone: m.phone });
+    sentLog.push(Date.now());
     await getTransport(c).sendMail({ from: { name: "Drivemax WhatsApp", address: c.from }, to: c.to, subject, text });
     console.log(`  ✉ mail-seintje verstuurd voor bericht van ${masked(m.phone)}`);
     return { sent: true };

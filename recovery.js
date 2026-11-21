@@ -15,7 +15,9 @@
  */
 const crypto = require("crypto");
 const { allowedCountries, mergeSettings } = require("./settings");
-const { inboundText, receivedAt, replyWindow, cleanText, oneLine, NO_WINDOW_TYPES, MAX_REPLY } = require("./inbox");
+const {
+  inboundText, receivedAt, replyWindow, cleanText, oneLine, scrubLog, scrubSecrets, NO_WINDOW_TYPES, MAX_REPLY,
+} = require("./inbox");
 
 // ---------- Afhankelijkheden (in de tests vervangen) ----------
 
@@ -610,7 +612,7 @@ function startMail(info) {
   return Promise.resolve()
     .then(() => getNotify().notifyInbound(info))
     .catch((e) => {
-      console.error(`  ✉ mail-seintje mislukt voor ${maskPhone(info.phone)}: ${String(e && e.message).slice(0, 200)}`);
+      console.error(`  ✉ mail-seintje mislukt voor ${maskPhone(info.phone)}: ${scrubLog(e && e.message)}`);
       return { sent: false, reason: "fout" };
     });
 }
@@ -719,22 +721,29 @@ const META_OUTSIDE_WINDOW = 131047; // Meta: "Re-engagement message" = buiten he
  * laatste bericht van die klant (regel van Meta). Testmodus en de hoofdschakelaar tellen hier niet:
  * het is altijd een antwoord aan iemand die zelf appte. Ook een afgemeld nummer mag een antwoord
  * op een eigen vraag krijgen (afmelden gaat over de herinneringen).
- * Geeft { status, ok?, error?, windowClosed?, unclear?, duplicate? } (status = HTTP-code voor het dashboard).
+ * seenUpTo = hoogste bericht-id dat in het dashboard te zien was: alleen die berichten tellen daarna
+ * als beantwoord (een vraag die tijdens het versturen binnenkomt blijft ongelezen).
+ * Geeft { status, ok?, error?, windowClosed?, unclear?, duplicate?, retryable? } (status = HTTP-code).
+ * retryable = zeker niet verstuurd, opnieuw proberen mag. Zonder retryable: niet blind opnieuw.
  */
-async function replyToCustomer({ phone, text, clientId, sentBy } = {}) {
+async function replyToCustomer({ phone, text, clientId, sentBy, seenUpTo } = {}) {
   const db = getDb();
   const to = String(phone || "").replace(/\D/g, "");
-  if (!/^\d{8,15}$/.test(to)) return { status: 400, error: "Ongeldig nummer" };
+  if (!/^\d{8,15}$/.test(to)) return { status: 400, retryable: true, error: "Ongeldig nummer" };
   const body = cleanText(text, MAX_REPLY + 1);
-  if (!body) return { status: 400, error: "Het antwoord is leeg" };
-  if (body.length > MAX_REPLY) return { status: 400, error: `Het antwoord is te lang (hooguit ${MAX_REPLY} tekens)` };
+  if (!body) return { status: 400, retryable: true, error: "Het antwoord is leeg" };
+  if (body.length > MAX_REPLY) return { status: 400, retryable: true, error: `Het antwoord is te lang (hooguit ${MAX_REPLY} tekens)` };
   const cid = /^[A-Za-z0-9_-]{8,64}$/.test(String(clientId || "")) ? String(clientId) : crypto.randomUUID();
   const c = cfg();
-  if (!c.metaPhoneId || !c.metaToken) return { status: 503, error: "META_PHONE_ID of META_TOKEN ontbreekt in Railway" };
+  if (!c.metaPhoneId || !c.metaToken) return { status: 503, retryable: true, error: "META_PHONE_ID of META_TOKEN ontbreekt in Railway" };
 
   const last = await db.lastInboundAt(to, NO_WINDOW_TYPES);
-  if (!last) return { status: 404, error: "Van dit nummer kwam geen bericht binnen; antwoorden kan alleen op een klantbericht" };
-  if (!replyWindow(last).open) return { status: 409, error: REPLY_WINDOW_CLOSED, windowClosed: true };
+  if (!last) return { status: 404, retryable: true, error: "Van dit nummer kwam geen bericht binnen; antwoorden kan alleen op een klantbericht" };
+  if (!replyWindow(last).open) return { status: 409, retryable: true, error: REPLY_WINDOW_CLOSED, windowClosed: true };
+
+  // Grens vóór het versturen vastleggen: wat daarna binnenkomt, is niet beantwoord.
+  const maxId = await db.maxInboundId(to);
+  const seen = Number.isInteger(Number(seenUpTo)) && Number(seenUpTo) > 0 ? Math.min(Number(seenUpTo), maxId) : maxId;
 
   // Eerst vastleggen, dan versturen: een dubbelklik (zelfde clientId) gaat er maar één keer uit.
   const id = await db.claimReply({ clientId: cid, phone: to, phoneMasked: maskPhone(to), text: body, sentBy: sentBy || null });
@@ -742,23 +751,29 @@ async function replyToCustomer({ phone, text, clientId, sentBy } = {}) {
 
   const res = await sendText(to, body);
   if (res.ok) {
-    await db.finishReply(id, { status: "sent", waMessageId: res.id });
-    await db.markInboundReplied(to);
+    // Verstuurd is verstuurd: gaat het bijwerken van de database daarna mis, dan toch "ok" (anders
+    // denkt het dashboard dat het mislukte en stuurt iemand het nog een keer).
+    try {
+      await db.finishReply(id, { status: "sent", waMessageId: res.id });
+      await db.markInboundReplied(to, seen);
+    } catch (e) {
+      console.error(`  ↩ antwoord naar ${maskPhone(to)} verstuurd, maar opslaan van de status mislukte: ${scrubLog(e && e.message)}`);
+    }
     console.log(`  ↩ antwoord verstuurd naar ${maskPhone(to)}`);
     return { status: 200, ok: true, id };
   }
-  const err = `${res.error.code ?? "?"}: ${res.error.message}`;
+  const err = scrubSecrets(`${res.error.code ?? "?"}: ${res.error.message}`);
   if (res.unclear) {
     await db.finishReply(id, { status: "unknown", error: err });
-    console.error(`  ↩ antwoord naar ${maskPhone(to)}: onduidelijk (${res.error.message})`);
+    console.error(`  ↩ antwoord naar ${maskPhone(to)}: onduidelijk (${scrubLog(res.error.message)})`);
     return { status: 502, unclear: true, error: "Onduidelijk antwoord van Meta: misschien is het bericht wél aangekomen. Niet zomaar opnieuw versturen." };
   }
   await db.finishReply(id, { status: "failed", error: err });
-  console.error(`  ↩ antwoord naar ${maskPhone(to)} geweigerd: ${err}`);
+  console.error(`  ↩ antwoord naar ${maskPhone(to)} geweigerd: ${scrubLog(err)}`);
   if (Number(res.error.code) === META_OUTSIDE_WINDOW) {
-    return { status: 409, windowClosed: true, error: `${REPLY_WINDOW_CLOSED} (Meta zegt: buiten de 24 uur)` };
+    return { status: 409, retryable: true, windowClosed: true, error: `${REPLY_WINDOW_CLOSED} (Meta zegt: buiten de 24 uur)` };
   }
-  return { status: 502, error: `Meta weigerde het bericht: ${err}` };
+  return { status: 502, retryable: true, error: `Meta weigerde het bericht: ${err}` };
 }
 
 // ---------- Hoofd-run (elke 5 min via cron) ----------

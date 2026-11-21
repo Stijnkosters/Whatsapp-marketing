@@ -369,45 +369,72 @@ async function finishReply(id, { status, waMessageId = null, error = null }) {
   ]);
 }
 
-// Na een antwoord: alle berichten van dit nummer tot nu toe als gelezen en beantwoord.
-async function markInboundReplied(phone) {
+// Hoogste id van een bericht van dit nummer (0 als er geen is): de grens voor gelezen/beantwoord.
+async function maxInboundId(phone) {
+  const r = await pool.query(`SELECT COALESCE(MAX(id),0)::int AS id FROM inbound_messages WHERE phone=$1`, [phone]);
+  return r.rows[0]?.id || 0;
+}
+
+// Na een antwoord: de berichten van dit nummer tot en met upToId als gelezen en beantwoord.
+// Wat later binnenkwam (ook tijdens het versturen) blijft ongelezen.
+async function markInboundReplied(phone, upToId) {
   await pool.query(
     `UPDATE inbound_messages SET replied_at=now(), read_at=COALESCE(read_at, now())
-      WHERE phone=$1 AND replied_at IS NULL AND received_at <= now()`,
-    [phone]
+      WHERE phone=$1 AND replied_at IS NULL AND id <= $2`,
+    [phone, upToId]
   );
 }
 
-async function markInboundRead(phone) {
-  const r = await pool.query(`UPDATE inbound_messages SET read_at=now() WHERE phone=$1 AND read_at IS NULL`, [phone]);
+// Knop "Gelezen": alleen de berichten die in beeld waren (tot en met upToId).
+async function markInboundRead(phone, upToId) {
+  const r = await pool.query(`UPDATE inbound_messages SET read_at=now() WHERE phone=$1 AND read_at IS NULL AND id <= $2`, [
+    phone, upToId,
+  ]);
   return r.rowCount;
 }
 
-// De 40 nummers met de nieuwste berichten (laatste 90 dagen), met onze antwoorden en of ze afgemeld zijn.
+// Gesprekken voor het dashboard: de 40 nummers met de nieuwste berichten (laatste 90 dagen) plus
+// ALLE nummers met een ongelezen bericht (hoe oud ook), per nummer de laatste 50 berichten en
+// antwoorden. Met per nummer het echte aantal ongelezen/totaal, en of het nummer afgemeld is.
 async function getInbox() {
   const inbound = await pool.query(`
     WITH phones AS (
-      SELECT phone, MAX(received_at) AS last FROM inbound_messages
-       WHERE received_at > now() - interval '90 days'
-       GROUP BY phone ORDER BY last DESC LIMIT 40
+      (SELECT phone FROM inbound_messages
+        WHERE received_at > now() - interval '90 days'
+        GROUP BY phone ORDER BY MAX(received_at) DESC LIMIT 40)
+      UNION
+      (SELECT DISTINCT phone FROM inbound_messages WHERE read_at IS NULL)
+    ),
+    ranked AS (
+      SELECT i.id, i.phone, i.phone_masked, i.profile_name, i.type, i.text, i.is_opt_out, i.checkout_name, i.product,
+             i.received_at, i.read_at, i.replied_at,
+             ROW_NUMBER() OVER (PARTITION BY i.phone ORDER BY i.received_at DESC, i.id DESC) AS rn
+        FROM inbound_messages i JOIN phones p ON p.phone = i.phone
     )
-    SELECT i.id, i.phone, i.phone_masked, i.profile_name, i.type, i.text, i.is_opt_out, i.checkout_name, i.product,
-           i.received_at, i.read_at, i.replied_at
-      FROM inbound_messages i JOIN phones p ON p.phone = i.phone
-     WHERE i.received_at > now() - interval '90 days'
-     ORDER BY i.received_at DESC, i.id DESC
-     LIMIT 2000`);
+    SELECT id, phone, phone_masked, profile_name, type, text, is_opt_out, checkout_name, product, received_at, read_at, replied_at
+      FROM ranked WHERE rn <= 50
+     ORDER BY received_at DESC, id DESC`);
   const phones = [...new Set(inbound.rows.map((x) => x.phone))];
-  if (!phones.length) return { inbound: [], replies: [], optedOut: [], unread: 0 };
+  if (!phones.length) return { inbound: [], replies: [], optedOut: [], unread: 0, counts: {} };
   const replies = await pool.query(
-    `SELECT id, phone, text, status, error, created_at FROM outbound_replies
-      WHERE phone = ANY($1::text[]) AND created_at > now() - interval '90 days'
-      ORDER BY created_at DESC LIMIT 2000`,
+    `SELECT id, phone, text, status, error, created_at FROM (
+       SELECT id, phone, text, status, error, created_at,
+              ROW_NUMBER() OVER (PARTITION BY phone ORDER BY created_at DESC, id DESC) AS rn
+         FROM outbound_replies WHERE phone = ANY($1::text[])
+     ) r WHERE rn <= 50
+     ORDER BY created_at DESC`,
     [phones]
   );
+  const countRows = await pool.query(
+    `SELECT phone, COUNT(*) FILTER (WHERE read_at IS NULL)::int AS unread, COUNT(*)::int AS total
+       FROM inbound_messages WHERE phone = ANY($1::text[]) GROUP BY phone`,
+    [phones]
+  );
+  const counts = {};
+  for (const r of countRows.rows) counts[r.phone] = { unread: r.unread, total: r.total };
   const opt = await pool.query(`SELECT phone FROM opt_outs WHERE phone = ANY($1::text[])`, [phones]);
   const unread = await pool.query(`SELECT COUNT(*)::int AS n FROM inbound_messages WHERE read_at IS NULL`);
-  return { inbound: inbound.rows, replies: replies.rows, optedOut: opt.rows.map((x) => x.phone), unread: unread.rows[0]?.n || 0 };
+  return { inbound: inbound.rows, replies: replies.rows, optedOut: opt.rows.map((x) => x.phone), unread: unread.rows[0]?.n || 0, counts };
 }
 
 // ---------- Dashboard ----------
@@ -484,6 +511,7 @@ module.exports = {
   lastInboundAt,
   claimReply,
   finishReply,
+  maxInboundId,
   markInboundReplied,
   markInboundRead,
   getInbox,

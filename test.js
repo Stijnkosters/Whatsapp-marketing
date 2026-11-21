@@ -101,8 +101,10 @@ function memDb(settings) {
       return r.id;
     },
     async finishReply(id, { status, waMessageId = null, error = null }) { Object.assign(st.replies.find((r) => r.id === id), { status, wa_message_id: waMessageId, error }); },
-    async markInboundReplied(phone) {
-      for (const x of st.inbound) if (x.phone === phone && !x.replied_at) { x.replied_at = new Date().toISOString(); x.read_at = x.read_at || x.replied_at; }
+    async maxInboundId(phone) { return st.inbound.filter((x) => x.phone === phone).reduce((m, x) => Math.max(m, x.id), 0); },
+    async markInboundReplied(phone, upToId) {
+      if (st.failMarkReplied) throw new Error("database weg na versturen");
+      for (const x of st.inbound) if (x.phone === phone && !x.replied_at && x.id <= upToId) { x.replied_at = new Date().toISOString(); x.read_at = x.read_at || x.replied_at; }
     },
   };
 }
@@ -189,6 +191,7 @@ global.fetch = async (url, init = {}) => {
     if (world.metaUnclear === "geen-id") { world.unclearSends++; return json({ messaging_product: "whatsapp" }); }
     if (world.metaError) return json({ error: world.metaError }, 400);
     if (body.type === "text" && world.textError) return json({ error: world.textError }, 400);
+    if (body.type === "text" && world.onText) await world.onText();
     world.sends.push(body);
     return json({ messages: [{ id: "wamid.TEST" + world.sends.length }] });
   }
@@ -1059,6 +1062,119 @@ test("gesprekken: nieuwste eerst, ongelezen geteld, antwoorden in het gesprek, a
   assert.equal(jan.optedOut, true);
   assert.deepEqual(jan.items.map((x) => `${x.dir}:${x.text}`), ["in:eerste", "out:antwoord", "in:tweede"]);
   assert.equal(jan.canReply, true);
+});
+
+// ---------- Tests bij de review van Astra (21 nov) ----------
+
+test("antwoord verstuurd maar database daarna stuk → toch 'ok' (niet opnieuw versturen); alleen zeker-niet-verstuurd is 'retryable'", async () => {
+  const db = resetWorld();
+  await R.handleWebhook(hook([inMsg({ id: "d1", from: "31612345678" })]));
+  db.st.failMarkReplied = true;
+  const logs = await captureLogs(async () => {
+    const r = await R.replyToCustomer({ phone: "31612345678", text: "Komt goed", clientId: "client-db-1" });
+    assert.equal(r.status, 200);
+    assert.equal(r.ok, true);
+  });
+  assert.equal(world.sends.length, 1);
+  assert.match(logs, /verstuurd, maar opslaan van de status mislukte/);
+  assert.ok(!logs.includes("31612345678"));
+  db.st.failMarkReplied = false;
+  // Zelfde klik nog eens: wordt geweigerd als dubbel, niet opnieuw verstuurd.
+  const again = await R.replyToCustomer({ phone: "31612345678", text: "Komt goed", clientId: "client-db-1" });
+  assert.equal(again.duplicate, true);
+  assert.notEqual(again.retryable, true);
+  assert.equal(world.sends.length, 1);
+
+  // Onduidelijk → niet retryable (dashboard houdt dezelfde sleutel); duidelijk geweigerd → wel.
+  world.metaUnclear = "timeout";
+  let r = await R.replyToCustomer({ phone: "31612345678", text: "x", clientId: "client-db-2" });
+  assert.equal(r.unclear, true);
+  assert.notEqual(r.retryable, true);
+  world.metaUnclear = null;
+  world.textError = { code: 131026, message: "Message undeliverable" };
+  r = await R.replyToCustomer({ phone: "31612345678", text: "y", clientId: "client-db-3" });
+  assert.equal(r.status, 502);
+  assert.equal(r.retryable, true);
+});
+
+test("vraag die binnenkomt terwijl het antwoord onderweg is, blijft ongelezen en onbeantwoord", async () => {
+  const db = resetWorld();
+  await R.handleWebhook(hook([inMsg({ id: "b1", from: "31612345678", body: "Vraag 1" })]));
+  world.onText = async () => {
+    await R.handleWebhook(hook([inMsg({ id: "b2", from: "31612345678", agoMs: 0, body: "Vraag 2, net binnen" })]));
+  };
+  const r = await R.replyToCustomer({ phone: "31612345678", text: "Antwoord op vraag 1", seenUpTo: 1 });
+  assert.equal(r.status, 200);
+  const [q1, q2] = db.st.inbound;
+  assert.ok(q1.replied_at && q1.read_at);
+  assert.equal(q2.replied_at, null);
+  assert.equal(q2.read_at, null);
+});
+
+test("foutmeldingen in de log zonder telefoonnummer en zonder geheimen", async () => {
+  Object.assign(process.env, { SMTP_HOST: "smtp.gmail.com", SMTP_PORT: "465", SMTP_USER: "info@drivemax.nl", SMTP_PASS: "geheim wachtwoord-xyz" });
+  try {
+    N._setTestHooks({ createTransport: () => ({ sendMail: async () => {
+      throw Object.assign(new Error("Recipient +31 6 1234 5678 rejected; auth geheimwachtwoord-xyz / geheim wachtwoord-xyz failed"), { code: "EENVELOPE" });
+    } }) });
+    const db = resetWorld();
+    R._setTestHooks({ notify: N });
+    const logs = await captureLogs(async () => {
+      const res = await R.handleWebhook(hook([inMsg({ id: "l1", from: "31612345678" })]));
+      await Promise.all(res.mails);
+      // Meta-fout met nummer erin bij een antwoord
+      world.textError = { code: 131030, message: "Recipient 31612345678 not in allowed list" };
+      await R.replyToCustomer({ phone: "31612345678", text: "hoi" });
+    });
+    assert.match(logs, /mail-seintje mislukt/);
+    assert.match(logs, /\[nummer\]/);
+    assert.ok(!/31612345678|1234 5678/.test(logs), "nummer in de log: " + logs);
+    assert.ok(!logs.includes("wachtwoord-xyz"), "geheim in de log");
+    assert.equal(db.st.inbound.length, 1);
+  } finally {
+    for (const k of ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS"]) delete process.env[k];
+    N._setTestHooks({ createTransport: null });
+  }
+});
+
+test("mail-seintje per bericht, ook bij veel berichten van één klant; alleen boven 100 per uur een waarschuwing", async () => {
+  Object.assign(process.env, { SMTP_HOST: "smtp.example.test", SMTP_PORT: "587", SMTP_USER: "info@drivemax.nl", SMTP_PASS: "x-geheim" });
+  try {
+    const sent = [];
+    let opts;
+    N._setTestHooks({ createTransport: (o) => { opts = o; return { sendMail: async (m) => { sent.push(m); } }; } });
+    resetWorld();
+    R._setTestHooks({ notify: N });
+    await captureLogs(async () => {
+      let res = await R.handleWebhook(hook(Array.from({ length: 11 }, (_, i) => inMsg({ id: "k" + i, from: "31612345678", body: "bericht " + i }))));
+      await Promise.all(res.mails);
+      assert.equal(sent.length, 11);
+      assert.equal(opts.secure, false);
+      assert.equal(opts.requireTLS, true); // 587 = STARTTLS verplicht
+      res = await R.handleWebhook(hook(Array.from({ length: 95 }, (_, i) => inMsg({ id: "v" + i, from: "3169" + String(1000000 + i), body: "flood" }))));
+      await Promise.all(res.mails);
+    });
+    // 100 seintjes + 1 waarschuwing; de overige 6 berichten staan alleen in het dashboard.
+    assert.equal(sent.filter((m) => m.subject.startsWith("WhatsApp van")).length, 100);
+    assert.equal(sent.filter((m) => /gepauzeerd/.test(m.subject)).length, 1);
+  } finally {
+    for (const k of ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS"]) delete process.env[k];
+    N._setTestHooks({ createTransport: null });
+  }
+});
+
+test("gesprekken: echte ongelezen-telling uit de database, oudere berichten gemeld, grens voor gelezen; tijd nooit in de toekomst", () => {
+  const now = Date.now();
+  const inbound = [
+    { id: 9, phone: "31611111111", type: "text", text: "nieuwste", received_at: new Date(now - 1000).toISOString(), read_at: null },
+    { id: 8, phone: "31611111111", type: "text", text: "ouder", received_at: new Date(now - 2000).toISOString(), read_at: null },
+  ];
+  const c = I.groupConversations(inbound, [], new Set(), { now, perConversation: 50, counts: { "31611111111": { unread: 5, total: 60 } } })[0];
+  assert.equal(c.unread, 5);
+  assert.equal(c.olderHidden, 58);
+  assert.equal(c.seenUpTo, 9);
+  assert.equal(I.receivedAt({ timestamp: String(Math.floor((now + 4 * 60000) / 1000)) }, now).getTime(), now);
+  assert.equal(I.receivedAt({}, now).getTime(), now);
 });
 
 test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook na de extra tests)", () => {

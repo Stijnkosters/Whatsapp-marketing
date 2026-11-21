@@ -32,6 +32,31 @@ const oneLine = (t, max = 80) => cleanText(t, 1000).replace(/\s+/g, " ").trim().
 
 const withCaption = (label, caption) => (caption ? `${label} ${caption}` : label);
 
+// Geheimen uit Railway die nooit in een log of opgeslagen foutmelding mogen komen.
+const SECRET_VARS = ["SMTP_PASS", "META_TOKEN", "META_APP_SECRET", "META_VERIFY_TOKEN", "SHOPIFY_CLIENT_SECRET", "SHOPIFY_TOKEN", "ADMIN_PASSWORD"];
+
+/** Geheimen (zoals ze in Railway staan, ook zonder spaties) vervangen door [geheim]. */
+function scrubSecrets(t) {
+  let s = String(t ?? "");
+  for (const k of SECRET_VARS) {
+    const v = String(process.env[k] || "");
+    for (const x of new Set([v, v.replace(/\s+/g, "")])) if (x.length >= 4) s = s.split(x).join("[geheim]");
+  }
+  return s;
+}
+
+/**
+ * Foutmelding van buiten (Meta, mailserver, database) veilig voor de log: geen geheimen en geen
+ * telefoonnummers (reeksen van 8+ cijfers, ook met spaties of streepjes ertussen), één regel, kort.
+ */
+function scrubLog(t, max = 200) {
+  return scrubSecrets(t)
+    .replace(/\+?\d[\d\s().-]{6,}\d/g, (m) => (m.replace(/\D/g, "").length >= 8 ? "[nummer]" : m))
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, max);
+}
+
 /** Wat er van een binnenkomend bericht als tekst bewaard en getoond wordt. */
 function inboundText(msg) {
   const m = msg || {};
@@ -67,12 +92,13 @@ function inboundText(msg) {
 }
 
 /**
- * Moment van ontvangst volgens Meta (unix-seconden). Ontbreekt het of ligt het in de toekomst,
- * dan nu. Meta's moment is het vroegste en dus het veiligste voor de 24-uursregel.
+ * Moment van ontvangst volgens Meta (unix-seconden). Meta's moment is het vroegste en dus het
+ * veiligste voor de 24-uursregel. Ontbreekt het, of ligt het in de toekomst, dan nu: nooit later
+ * dan het moment dat wij het bericht krijgen, zodat het venster nooit te lang open staat.
  */
 function receivedAt(msg, now = Date.now()) {
   const t = Number(msg?.timestamp) * 1000;
-  if (!Number.isFinite(t) || t <= 0 || t > now + 5 * 60000) return new Date(now);
+  if (!Number.isFinite(t) || t <= 0 || t > now) return new Date(now);
   return new Date(t);
 }
 
@@ -86,8 +112,10 @@ function replyWindow(lastInboundAt, now = Date.now()) {
 /**
  * Binnenkomende berichten en onze antwoorden per nummer samenvoegen.
  * Nieuwste gesprek bovenaan; binnen een gesprek oud → nieuw (zoals in WhatsApp).
+ * counts (optioneel): per nummer { unread, total } uit de database, zodat ook ongelezen berichten
+ * die niet meer in het getoonde stuk van het gesprek staan meetellen.
  */
-function groupConversations(inbound, replies, optedOut = new Set(), { now = Date.now(), perConversation = 30 } = {}) {
+function groupConversations(inbound, replies, optedOut = new Set(), { now = Date.now(), perConversation = 50, counts = null } = {}) {
   const map = new Map();
   const get = (phone) => {
     if (!map.has(phone)) {
@@ -125,9 +153,18 @@ function groupConversations(inbound, replies, optedOut = new Set(), { now = Date
   }
   const out = [...map.values()].map((c) => {
     c.items.sort((a, b) => new Date(a.at) - new Date(b.at) || (a.dir === b.dir ? a.id - b.id : a.dir === "in" ? -1 : 1));
+    const inCount = c.items.filter((x) => x.dir === "in").length;
     c.items = c.items.slice(-perConversation);
+    const n = counts && (counts instanceof Map ? counts.get(c.phone) : counts[c.phone]);
+    if (n) c.unread = Math.max(c.unread, Number(n.unread) || 0);
+    const total = n ? Number(n.total) || inCount : inCount;
+    // Hoogste id van een binnenkomend bericht dat in beeld is: "gelezen" en "beantwoord" gelden tot hier.
+    const seenUpTo = c.items.filter((x) => x.dir === "in").reduce((m, x) => Math.max(m, Number(x.id) || 0), 0);
     const w = replyWindow(c.lastInboundAt, now);
-    return { ...c, lastAt: new Date(c.lastAt).toISOString(), canReply: w.open, replyUntil: w.until };
+    return {
+      ...c, lastAt: new Date(c.lastAt).toISOString(), canReply: w.open, replyUntil: w.until, seenUpTo,
+      olderHidden: Math.max(0, total - c.items.filter((x) => x.dir === "in").length),
+    };
   });
   out.sort((a, b) => new Date(b.lastAt) - new Date(a.lastAt));
   return out;
@@ -135,5 +172,5 @@ function groupConversations(inbound, replies, optedOut = new Set(), { now = Date
 
 module.exports = {
   WINDOW_MS, WINDOW_MARGIN_MS, NO_WINDOW_TYPES, MAX_REPLY,
-  cleanText, oneLine, inboundText, receivedAt, replyWindow, groupConversations,
+  cleanText, oneLine, inboundText, receivedAt, replyWindow, groupConversations, scrubLog, scrubSecrets,
 };

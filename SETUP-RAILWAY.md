@@ -268,6 +268,9 @@ het bericht, het volledige nummer, de winkelwagen en een link naar het dashboard
 afmelding ("stop", afmeldknop) of alleen een duimpje. Staan de SMTP-instellingen er niet, dan gaat er
 geen mail en staat er in het dashboard "mail-seintje uit"; de berichten komen dan wel in het dashboard.
 Lukt een mail niet, dan staat het bericht toch in het dashboard (alleen een regel in Railway → Logs).
+Alleen bij een stortvloed (meer dan 100 berichten in een uur) pauzeren de seintjes en komt er één
+waarschuwingsmail: Gmail laat een account maar een beperkt aantal mails per dag versturen, en daarboven
+kan info@drivemax.nl een dag lang niets meer versturen. Alle berichten staan dan gewoon in het dashboard.
 
 ### Gmail-app-wachtwoord voor info@drivemax.nl (Stijn)
 
@@ -365,8 +368,12 @@ WhatsApp Manager bij het nummer (nu: High).
 - Berichten van klanten: opgeslagen in de tabel `inbound_messages`; komt hetzelfde bericht twee keer van
   Meta, dan staat het er één keer in en gaat er één mail. De app antwoordt Meta pas "ok" als het bericht is
   opgeslagen; het mail-seintje gaat daarna los en kan dat nooit laten mislukken. Antwoorden staan in
-  `outbound_replies`; een dubbelklik op Versturen gaat er maar één keer uit. Mislukt een antwoord volgens
-  Meta, dan staat er "MISLUKT" bij in het gesprek
+  `outbound_replies`; een dubbelklik op Versturen gaat er maar één keer uit, en bij twijfel (geen duidelijk
+  antwoord van Meta of van de server) gaat hetzelfde antwoord ook niet nog een keer. Mislukt een antwoord
+  volgens Meta, dan staat er "MISLUKT" bij in het gesprek. "Gelezen" en "beantwoord" gelden alleen voor de
+  berichten die in beeld waren; wat tijdens het versturen binnenkomt, blijft ongelezen
+- Dashboard: de 40 nieuwste gesprekken plus elk gesprek met een ongelezen bericht (hoe oud ook), per
+  gesprek de laatste 50 berichten
 - 24-uursregel: de app rekent vanaf het tijdstip dat Meta bij het klantbericht meegeeft, met 2 minuten
   marge. Een duimpje of systeemmelding telt niet als klantbericht
 - Tests: `npm test` (Shopify en Meta nagebootst, er gaat niets de deur uit)

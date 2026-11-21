@@ -426,14 +426,15 @@ function renderInbox(convs){
     const name=c.profileName?esc(c.profileName):`<span style="color:var(--dim)">naam onbekend</span>`;
     const cart=c.checkoutName?`Winkelwagen <b>${esc(c.checkoutName)}</b>${c.product?" · "+esc(c.product):""}`:"Niet gekoppeld aan een herinnering";
     const reply=c.canReply
-      ?`<div class="reply"><textarea data-reply="${p}" maxlength="4096" placeholder="Antwoord (gewoon WhatsApp-bericht)…"></textarea><button type="button" class="mini" data-send="${p}">Versturen</button><small>Antwoorden kan tot ${tFmt(c.replyUntil)} (24 uur na het laatste bericht van de klant).${c.optedOut?" Let op: dit nummer is afgemeld voor herinneringen; een antwoord op een eigen vraag mag.":""}</small></div>`
+      ?`<div class="reply"><textarea data-reply="${p}" maxlength="4096" placeholder="Antwoord (gewoon WhatsApp-bericht)…"></textarea><button type="button" class="mini" data-send="${p}" data-seen="${Number(c.seenUpTo)||0}">Versturen</button><small>Antwoorden kan tot ${tFmt(c.replyUntil)} (24 uur na het laatste bericht van de klant).${c.optedOut?" Let op: dit nummer is afgemeld voor herinneringen; een antwoord op een eigen vraag mag.":""}</small></div>`
       :`<div class="closed">Meer dan 24 uur geleden: bel of mail de klant (+${p}).</div>`;
     return `<div class="conv${c.unread?" unread":""}">
       <div class="conv-head">
         <div><div class="who"><b>${name}</b><a href="tel:+${p}">+${p}</a> ${c.unread?`<span class="tag ok">${c.unread} nieuw</span>`:""} ${c.optedOut?`<span class="tag pend">afgemeld voor herinneringen</span>`:""}</div>
         <div class="conv-meta">${cart} · laatste: ${tFmt(c.lastAt)}</div></div>
-        ${c.unread?`<button type="button" class="mini ghost" data-read="${p}">Gelezen</button>`:""}
+        ${c.unread?`<button type="button" class="mini ghost" data-read="${p}" data-seen="${Number(c.seenUpTo)||0}">Gelezen</button>`:""}
       </div>
+      ${c.olderHidden?`<div class="conv-meta">${Number(c.olderHidden)} oudere berichten niet getoond${c.unread>c.items.filter(x=>x.dir==="in"&&!x.read).length?" (waarvan een deel ongelezen)":""}.</div>`:""}
       <div class="thread">${c.items.map(bubble).join("")}</div>
       ${reply}
     </div>`;
@@ -459,7 +460,9 @@ $("inbox").addEventListener("click",e=>{
 
 async function markRead(phone,btn){
   if(btn)btn.disabled=true;
-  try{await fetch("/api/messages/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})})}
+  // Alleen tot en met het laatste bericht dat in beeld is; wat net binnenkwam blijft ongelezen.
+  const upToId=Number(btn&&btn.dataset.seen)||0;
+  try{await fetch("/api/messages/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone,upToId})})}
   finally{loadMessages()}
 }
 
@@ -472,12 +475,14 @@ async function sendReply(phone,btn){
   const b=btn||document.querySelector(`[data-send="${p}"]`);
   if(b){b.disabled=true;b.textContent="Bezig…"}
   const clientId=CLIENT_IDS[p]||(CLIENT_IDS[p]=newId());
+  const seenUpTo=Number(b&&b.dataset.seen)||0;
   try{
-    const r=await fetch("/api/messages/reply",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:p,text,clientId})});
+    const r=await fetch("/api/messages/reply",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:p,text,clientId,seenUpTo})});
     const d=await r.json().catch(()=>({}));
     if(r.ok||d.duplicate){DRAFTS[p]="";delete CLIENT_IDS[p];if(t)t.value=""}
-    // Duidelijk geweigerd: opnieuw proberen mag (nieuw id). Onduidelijk: zelfde id houden, dan gaat het nooit dubbel.
-    else if(!d.unclear)delete CLIENT_IDS[p];
+    // Alleen als de server zegt dat het zeker NIET verstuurd is, mag een nieuwe poging (nieuw id).
+    // In alle andere gevallen (onduidelijk, serverfout, geen antwoord) hetzelfde id: nooit dubbel.
+    else if(d.retryable===true)delete CLIENT_IDS[p];
     if(!r.ok)alert(d.error||("Versturen mislukt ("+r.status+")"));
   }catch(e){
     alert("Geen antwoord van de server. Kijk eerst of het antwoord in het gesprek staat voordat je het opnieuw stuurt.");
