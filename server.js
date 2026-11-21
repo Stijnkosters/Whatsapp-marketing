@@ -113,6 +113,46 @@ app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
 
 // ---------- API ----------
 
+// Alleen-lezen diagnose (achter de login): wat Meta zegt over het nummer, het WhatsApp-account en
+// de koppeling met deze app. Gebruikt het eigen token in Railway; het token zelf komt nergens in het antwoord.
+app.get("/api/diag", async (req, res) => {
+  const token = process.env.META_TOKEN;
+  const phone = process.env.META_PHONE_ID;
+  const waba = process.env.META_WABA_ID;
+  const v = process.env.META_API_VERSION || "v26.0";
+  if (!token) return res.status(400).json({ error: "META_TOKEN ontbreekt" });
+  // Alles wat terugkomt eerst schoonmaken: pagineerlinks weg, token en access_token=... onleesbaar.
+  const scrub = (x) => {
+    const s = JSON.stringify(x === undefined ? null : x)
+      .split(token).join("[token]")
+      .replace(/access_token=[^&"\s]+/gi, "access_token=[token]");
+    const o = JSON.parse(s);
+    if (o && typeof o === "object") { delete o.paging; if (o.body && typeof o.body === "object") delete o.body.paging; }
+    return o;
+  };
+  const get = async (p) => {
+    try {
+      const r = await fetch(`https://graph.facebook.com/${v}/${p}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(10000),
+      });
+      const body = await r.json().catch(() => ({}));
+      return scrub({ status: r.status, body });
+    } catch (e) {
+      return scrub({ error: String(e && e.message) });
+    }
+  };
+  const out = {};
+  if (phone) out.phone = await get(`${encodeURIComponent(phone)}?fields=display_phone_number,verified_name,name_status,status,platform_type,code_verification_status,quality_rating,messaging_limit_tier,account_mode`);
+  if (waba) {
+    out.waba = await get(`${encodeURIComponent(waba)}?fields=name,currency,timezone_id,account_review_status,business_verification_status,ownership_type,primary_funding_id`);
+    out.subscribedApps = await get(`${encodeURIComponent(waba)}/subscribed_apps`);
+    out.phones = await get(`${encodeURIComponent(waba)}/phone_numbers?fields=id,display_phone_number,platform_type,status`);
+  }
+  out.permissions = await get(`me/permissions`);
+  res.json(out);
+});
+
 app.get("/api/overview", async (req, res) => {
   try {
     const [settings, stats] = await Promise.all([db.getSettings(), db.getStats()]);
