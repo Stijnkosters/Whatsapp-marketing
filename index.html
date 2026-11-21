@@ -80,7 +80,37 @@
   select{background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--txt);font-family:inherit;font-size:.72rem;padding:7px 9px}
   input.wide{width:100%;text-transform:none;margin-top:8px}
   .tag.fail{background:#4a1f1f;color:var(--danger)} .tag.ok{background:var(--wa-dim);color:var(--wa)} .tag.pend{background:var(--line);color:var(--dim)}
-  @media(max-width:860px){.grid{grid-template-columns:1fr}.pipeline{grid-template-columns:repeat(2,1fr);gap:10px}.pipeline::before{display:none}.stage{margin:0}}
+  /* tabbladen */
+  .tabs{display:flex;gap:6px;margin-top:18px}
+  .tabs button{width:auto;margin:0;background:none;border:1px solid var(--line);color:var(--dim);padding:8px 16px}
+  .tabs button.on{border-color:var(--wa);color:var(--wa)}
+  .badge{display:inline-block;min-width:18px;padding:1px 6px;margin-left:6px;border-radius:10px;background:var(--wa);color:#06130B;font-size:.68rem;line-height:1.4;text-align:center}
+  [hidden]{display:none!important}
+  /* berichten */
+  button.mini{width:auto;margin:0;padding:7px 12px;font-size:.72rem}
+  button.mini.ghost{margin:0}
+  .mailbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:.72rem;color:var(--dim);margin:18px 0 4px}
+  .mailbar b{color:var(--txt);font-weight:500}
+  .conv{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--line);border-radius:10px;padding:14px 16px;margin-top:14px}
+  .conv.unread{border-left-color:var(--wa)}
+  .conv-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
+  .conv-head .who{font-size:.85rem;overflow-wrap:anywhere}
+  .conv-head .who a{color:var(--dim);text-decoration:none;margin-left:6px}
+  .conv-meta{font-size:.68rem;color:var(--dim);margin-top:4px}
+  .thread{margin-top:12px;display:flex;flex-direction:column;gap:8px;max-height:360px;overflow-y:auto;padding-right:4px}
+  .bubble{max-width:78%;border-radius:10px;padding:8px 11px;font-size:.78rem;line-height:1.45}
+  .bubble .txt{white-space:pre-wrap;word-break:break-word}
+  .bubble .when{font-size:.6rem;color:var(--dim);margin-top:4px}
+  .bubble.in{align-self:flex-start;background:var(--bg);border:1px solid var(--line)}
+  .bubble.in.new{border-color:var(--wa)}
+  .bubble.out{align-self:flex-end;background:var(--wa-dim);color:#DFF7E8}
+  .bubble.out .when{color:#9FD9B5}
+  .reply{margin-top:12px;display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap}
+  .reply textarea{flex:1;min-width:200px;min-height:60px;background:var(--bg);border:1px solid var(--line);border-radius:6px;color:var(--txt);font-family:inherit;font-size:.78rem;padding:8px 10px;resize:vertical}
+  .reply textarea:focus{outline:none;border-color:var(--wa)}
+  .reply small{display:block;width:100%;font-size:.62rem;color:var(--dim)}
+  .closed{margin-top:12px;font-size:.72rem;color:var(--r2);border:1px dashed var(--line);border-radius:6px;padding:9px 12px}
+  @media(max-width:860px){.grid{grid-template-columns:1fr}.pipeline{grid-template-columns:repeat(2,1fr);gap:10px}.pipeline::before{display:none}.stage{margin:0}.bubble{max-width:92%}}
 </style>
 </head>
 <body>
@@ -90,6 +120,17 @@
     <div class="status" id="status"><span class="dot"></span>laden…</div>
   </header>
 
+  <nav class="tabs">
+    <button type="button" data-tab="overzicht" class="on">Overzicht</button>
+    <button type="button" data-tab="berichten">Berichten<span class="badge" id="unreadBadge" hidden></span></button>
+  </nav>
+
+  <div id="tab-berichten" hidden>
+    <div class="mailbar" id="mailbar"></div>
+    <div id="inbox"><div class="empty">laden…</div></div>
+  </div>
+
+  <div id="tab-overzicht">
   <div id="alerts"></div>
   <div id="pipeline"></div>
 
@@ -113,6 +154,7 @@
       <div class="box" id="settings"></div>
     </div>
   </div>
+  </div>
 </div>
 
 <script>
@@ -134,7 +176,8 @@ async function load(){
   if(!DIRTY)renderSettings(d); // niet overschrijven waar Stijn net mee bezig is
   const last=d.stats.recent.find(m=>m.status==="sent")?.sent_at;
   const run=d.lastRun?.at?new Date(d.lastRun.at).toLocaleTimeString("nl-NL",{hour:"2-digit",minute:"2-digit"}):"nog niet";
-  $("status").innerHTML=`<span class="dot" style="${S.enabled?"":"background:var(--dim);box-shadow:none"}"></span>${S.enabled?(S.testMode?"<b>testmodus</b>":"<b>live</b>"):"<b>uit</b>"} · laatste run: <b>${run}</b> · laatste bericht: <b>${last?new Date(last).toLocaleString("nl-NL"):"nog geen"}</b>`;
+  const mail=d.config.mail||{};
+  $("status").innerHTML=`<span class="dot" style="${S.enabled?"":"background:var(--dim);box-shadow:none"}"></span>${S.enabled?(S.testMode?"<b>testmodus</b>":"<b>live</b>"):"<b>uit</b>"} · laatste run: <b>${run}</b> · laatste bericht: <b>${last?new Date(last).toLocaleString("nl-NL"):"nog geen"}</b> · mail-seintje: <b>${mail.on?"aan":"uit"}</b>`;
 }
 
 function renderAlerts(d){
@@ -327,8 +370,138 @@ async function runNow(btn,dry){
   }finally{btn.textContent=label;btn.disabled=false;load()}
 }
 
+// ---------- Berichten van klanten ----------
+// Alles wat van een klant komt (naam, tekst, product) gaat door esc() of textContent: nooit als HTML.
+let INBOX=null;
+const DRAFTS={};      // nummer → tekst die nog niet verstuurd is (blijft staan bij verversen)
+const CLIENT_IDS={};  // nummer → id van dit concept; zelfde id = server stuurt het maar één keer
+const SENDING={};
+const tFmt=x=>new Date(x).toLocaleString("nl-NL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
+const newId=()=>(window.crypto&&crypto.randomUUID)?crypto.randomUUID():("id-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,12));
+const digits=v=>String(v||"").replace(/\D/g,"");
+
+function showTab(t){
+  const tab=t==="berichten"?"berichten":"overzicht";
+  document.querySelectorAll(".tabs button").forEach(b=>b.classList.toggle("on",b.dataset.tab===tab));
+  $("tab-overzicht").hidden=tab!=="overzicht";
+  $("tab-berichten").hidden=tab!=="berichten";
+  if(location.hash!=="#"+tab)history.replaceState(null,"","#"+tab);
+}
+document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{showTab(b.dataset.tab);if(b.dataset.tab==="berichten")loadMessages()});
+
+async function loadMessages(){
+  let d;
+  try{const r=await fetch("/api/messages");d=await r.json();if(!r.ok)throw new Error(d.error||r.status)}
+  catch(e){$("inbox").innerHTML=`<div class="warn">Berichten laden mislukt: ${esc(e.message)}</div>`;return}
+  INBOX=d;
+  const b=$("unreadBadge");b.hidden=!d.unread;b.textContent=d.unread||"";
+  renderMailbar(d.mail||{});
+  renderInbox(d.conversations||[]);
+}
+
+function renderMailbar(m){
+  $("mailbar").innerHTML=m.on
+    ?`<span>Mail-seintje <b>aan</b> · elk nieuw bericht gaat ook naar <b>${esc(m.to)}</b></span><button type="button" class="mini ghost" id="testMail">Stuur testmail</button>`
+    :`<span>Mail-seintje <b>uit</b> · ontbreekt in Railway: ${esc((m.missing||[]).join(", "))}. Berichten staan wel hier.</span>`;
+  if(m.on)$("testMail").onclick=testMail;
+}
+
+function bubble(it){
+  if(it.dir==="out"){
+    const st=it.status==="sent"?"verstuurd":it.status==="failed"?"MISLUKT":it.status==="unknown"?"onduidelijk":"bezig";
+    return `<div class="bubble out"><div class="txt">${esc(it.text)}</div><div class="when">${tFmt(it.at)} · ${st}${it.error?` <span title="${esc(it.error)}">(${esc(String(it.error).slice(0,60))})</span>`:""}</div></div>`;
+  }
+  const tags=[it.optOut?`<span class="tag fail">afmelding</span>`:"",!it.read?`<span class="tag ok">nieuw</span>`:""].filter(Boolean).join(" ");
+  return `<div class="bubble in${it.read?"":" new"}"><div class="txt">${esc(it.text)}</div><div class="when">${tFmt(it.at)} ${tags}</div></div>`;
+}
+
+function renderInbox(convs){
+  // Waar iemand mee bezig is (focus + cursor in een antwoordveld) na het verversen terugzetten.
+  const act=document.activeElement;
+  const focusPhone=act&&act.dataset&&act.dataset.reply?act.dataset.reply:null;
+  const sel=focusPhone?[act.selectionStart,act.selectionEnd]:null;
+  if(!convs.length){$("inbox").innerHTML=`<div class="empty">Nog geen berichten van klanten. Zodra iemand de WhatsApp-herinnering beantwoordt of zelf appt, staat het hier.</div>`;return}
+  $("inbox").innerHTML=convs.map(c=>{
+    const p=digits(c.phone);
+    const name=c.profileName?esc(c.profileName):`<span style="color:var(--dim)">naam onbekend</span>`;
+    const cart=c.checkoutName?`Winkelwagen <b>${esc(c.checkoutName)}</b>${c.product?" · "+esc(c.product):""}`:"Niet gekoppeld aan een herinnering";
+    const reply=c.canReply
+      ?`<div class="reply"><textarea data-reply="${p}" maxlength="4096" placeholder="Antwoord (gewoon WhatsApp-bericht)…"></textarea><button type="button" class="mini" data-send="${p}">Versturen</button><small>Antwoorden kan tot ${tFmt(c.replyUntil)} (24 uur na het laatste bericht van de klant).${c.optedOut?" Let op: dit nummer is afgemeld voor herinneringen; een antwoord op een eigen vraag mag.":""}</small></div>`
+      :`<div class="closed">Meer dan 24 uur geleden: bel of mail de klant (+${p}).</div>`;
+    return `<div class="conv${c.unread?" unread":""}">
+      <div class="conv-head">
+        <div><div class="who"><b>${name}</b><a href="tel:+${p}">+${p}</a> ${c.unread?`<span class="tag ok">${c.unread} nieuw</span>`:""} ${c.optedOut?`<span class="tag pend">afgemeld voor herinneringen</span>`:""}</div>
+        <div class="conv-meta">${cart} · laatste: ${tFmt(c.lastAt)}</div></div>
+        ${c.unread?`<button type="button" class="mini ghost" data-read="${p}">Gelezen</button>`:""}
+      </div>
+      <div class="thread">${c.items.map(bubble).join("")}</div>
+      ${reply}
+    </div>`;
+  }).join("");
+  // Concepten terugzetten (via .value, niet via HTML) en de gesprekken naar onderen scrollen.
+  document.querySelectorAll("textarea[data-reply]").forEach(t=>{t.value=DRAFTS[t.dataset.reply]||""});
+  document.querySelectorAll(".thread").forEach(t=>{t.scrollTop=t.scrollHeight});
+  if(focusPhone){const t=document.querySelector(`textarea[data-reply="${digits(focusPhone)}"]`);if(t){t.focus();try{t.setSelectionRange(sel[0],sel[1])}catch{}}}
+}
+
+$("inbox").addEventListener("input",e=>{
+  const p=e.target.dataset&&e.target.dataset.reply;
+  if(p){DRAFTS[p]=e.target.value;delete CLIENT_IDS[p]} // tekst aangepast = nieuw concept
+});
+$("inbox").addEventListener("keydown",e=>{
+  const p=e.target.dataset&&e.target.dataset.reply;
+  if(p&&e.key==="Enter"&&(e.metaKey||e.ctrlKey)){e.preventDefault();sendReply(p)}
+});
+$("inbox").addEventListener("click",e=>{
+  const r=e.target.closest("[data-read]");if(r)return markRead(r.dataset.read,r);
+  const s=e.target.closest("[data-send]");if(s)return sendReply(s.dataset.send,s);
+});
+
+async function markRead(phone,btn){
+  if(btn)btn.disabled=true;
+  try{await fetch("/api/messages/read",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone})})}
+  finally{loadMessages()}
+}
+
+async function sendReply(phone,btn){
+  const p=digits(phone);
+  const t=document.querySelector(`textarea[data-reply="${p}"]`);
+  const text=(t?t.value:"").trim();
+  if(!text||SENDING[p])return;
+  SENDING[p]=true;
+  const b=btn||document.querySelector(`[data-send="${p}"]`);
+  if(b){b.disabled=true;b.textContent="Bezig…"}
+  const clientId=CLIENT_IDS[p]||(CLIENT_IDS[p]=newId());
+  try{
+    const r=await fetch("/api/messages/reply",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:p,text,clientId})});
+    const d=await r.json().catch(()=>({}));
+    if(r.ok||d.duplicate){DRAFTS[p]="";delete CLIENT_IDS[p];if(t)t.value=""}
+    // Duidelijk geweigerd: opnieuw proberen mag (nieuw id). Onduidelijk: zelfde id houden, dan gaat het nooit dubbel.
+    else if(!d.unclear)delete CLIENT_IDS[p];
+    if(!r.ok)alert(d.error||("Versturen mislukt ("+r.status+")"));
+  }catch(e){
+    alert("Geen antwoord van de server. Kijk eerst of het antwoord in het gesprek staat voordat je het opnieuw stuurt.");
+  }finally{
+    SENDING[p]=false;
+    if(b){b.disabled=false;b.textContent="Versturen"}
+    loadMessages();
+  }
+}
+
+async function testMail(){
+  const b=$("testMail");b.disabled=true;b.textContent="Bezig…";
+  try{
+    const r=await fetch("/api/notify/test",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"});
+    const d=await r.json().catch(()=>({}));
+    alert(d.sent?`Testmail verstuurd naar ${d.to}. Kijk in de inbox (en in Spam).`:(d.reason||"Testmail mislukt"));
+  }finally{b.disabled=false;b.textContent="Stuur testmail"}
+}
+
 load();
+showTab(location.hash==="#berichten"?"berichten":"overzicht");
+loadMessages();
 setInterval(load,120000); // ververs elke 2 min
+setInterval(loadMessages,30000); // berichten elke 30 seconden
 </script>
 </body>
 </html>

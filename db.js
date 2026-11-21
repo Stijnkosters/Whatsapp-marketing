@@ -4,6 +4,8 @@
  *   status: pending (bezig) · sent · unknown (onduidelijk, telt als verstuurd) · failed (afgewezen)
  * - links: korte doorstuurlinks per checkout + kliks
  * - opt_outs: klanten die zich hebben afgemeld (nooit meer benaderen)
+ * - inbound_messages: berichten die klanten ons sturen (Berichten in het dashboard)
+ * - outbound_replies: onze gewone antwoorden daarop (alleen binnen 24 uur)
  * - settings: instelbaar via dashboard
  */
 const { Pool } = require("pg");
@@ -79,6 +81,41 @@ async function init() {
       source TEXT,
       opted_out_at TIMESTAMPTZ NOT NULL DEFAULT now()
     );
+    -- Berichten van klanten. wa_message_id is uniek: stuurt Meta hetzelfde bericht twee keer, dan één regel.
+    -- phone = volledig nummer (nodig om te antwoorden); in de log komt alleen phone_masked.
+    CREATE TABLE IF NOT EXISTS inbound_messages (
+      id SERIAL PRIMARY KEY,
+      wa_message_id TEXT NOT NULL UNIQUE,
+      phone TEXT NOT NULL,
+      phone_masked TEXT,
+      profile_name TEXT,
+      type TEXT,
+      text TEXT,
+      is_opt_out BOOLEAN NOT NULL DEFAULT false,
+      checkout_name TEXT,
+      product TEXT,
+      received_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      read_at TIMESTAMPTZ,
+      replied_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS inbound_messages_phone ON inbound_messages (phone, received_at);
+    CREATE INDEX IF NOT EXISTS inbound_messages_received ON inbound_messages (received_at);
+    -- Onze antwoorden. client_id is uniek: dubbelklik of opnieuw versturen vanuit de browser = één bericht.
+    CREATE TABLE IF NOT EXISTS outbound_replies (
+      id SERIAL PRIMARY KEY,
+      client_id TEXT NOT NULL UNIQUE,
+      phone TEXT NOT NULL,
+      phone_masked TEXT,
+      text TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      wa_message_id TEXT,
+      error TEXT,
+      sent_by TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS outbound_replies_phone ON outbound_replies (phone, created_at);
+    CREATE INDEX IF NOT EXISTS outbound_replies_wa_id ON outbound_replies (wa_message_id);
   `);
   const r = await pool.query(`SELECT 1 FROM settings WHERE key='config'`);
   if (!r.rowCount) {
@@ -192,9 +229,12 @@ async function markFailed(checkoutId, reminder, error) {
   ]);
 }
 
-// Meta meldt later via de webhook dat een bericht toch niet aankwam.
+// Meta meldt later via de webhook dat een bericht toch niet aankwam (herinnering of antwoord).
 async function markFailedByWaId(waMessageId, error) {
   await pool.query(`UPDATE sent_messages SET status='failed', error=$2 WHERE wa_message_id=$1`, [
+    waMessageId, String(error).slice(0, 500),
+  ]);
+  await pool.query(`UPDATE outbound_replies SET status='failed', error=$2 WHERE wa_message_id=$1`, [
     waMessageId, String(error).slice(0, 500),
   ]);
 }
@@ -272,6 +312,104 @@ async function addOptOut(phone, phoneMasked, source) {
   );
 }
 
+// ---------- Klantberichten (Berichten in het dashboard) ----------
+
+/**
+ * Bericht van een klant opslaan. Dubbel binnengekomen (zelfde wa_message_id) = niets doen.
+ * Koppelt aan de herinnering waar de klant op antwoordde (context.id), anders aan de laatste
+ * herinnering naar dit nummer vóór het bericht (1 minuut speling voor klokverschil met Meta).
+ * Geeft { isNew, checkoutName, product }.
+ */
+async function saveInbound(m) {
+  const r = await pool.query(
+    `WITH link AS (
+       SELECT checkout_name, product FROM sent_messages
+        WHERE ($9::text IS NOT NULL AND wa_message_id = $9::text)
+           OR (phone_hash = $4::text AND status IN ${MAYBE_DELIVERED} AND sent_at <= $8::timestamptz + interval '1 minute')
+        ORDER BY COALESCE(wa_message_id = $9::text, false) DESC, sent_at DESC
+        LIMIT 1
+     )
+     INSERT INTO inbound_messages
+       (wa_message_id, phone, phone_masked, profile_name, type, text, is_opt_out, received_at, read_at, checkout_name, product)
+     SELECT $1::text, $2::text, $3::text, $5::text, $6::text, $7::text, $10::boolean, $8::timestamptz, $11::timestamptz,
+            (SELECT checkout_name FROM link), (SELECT product FROM link)
+     ON CONFLICT (wa_message_id) DO NOTHING
+     RETURNING id, checkout_name, product`,
+    [m.waMessageId, m.phone, m.phoneMasked, m.phoneHash, m.profileName || null, m.type || null, m.text || "",
+     m.receivedAt, m.contextId || null, !!m.isOptOut, m.readAt || null]
+  );
+  if (!r.rowCount) return { isNew: false };
+  return { isNew: true, id: r.rows[0].id, checkoutName: r.rows[0].checkout_name, product: r.rows[0].product };
+}
+
+// Laatste bericht van dit nummer dat het 24-uursvenster van Meta opent (ms, of null).
+async function lastInboundAt(phone, excludedTypes = []) {
+  const r = await pool.query(
+    `SELECT MAX(received_at) AS at FROM inbound_messages WHERE phone=$1 AND NOT (COALESCE(type,'') = ANY($2::text[]))`,
+    [phone, excludedTypes]
+  );
+  return r.rows[0]?.at ? new Date(r.rows[0].at).getTime() : null;
+}
+
+// Eerst het antwoord vastleggen, dan pas versturen. Bestaat client_id al, dan was het al verstuurd (dubbelklik).
+async function claimReply(m) {
+  const r = await pool.query(
+    `INSERT INTO outbound_replies (client_id, phone, phone_masked, text, sent_by, status)
+     VALUES ($1,$2,$3,$4,$5,'pending')
+     ON CONFLICT (client_id) DO NOTHING
+     RETURNING id`,
+    [m.clientId, m.phone, m.phoneMasked, m.text, m.sentBy || null]
+  );
+  return r.rowCount ? r.rows[0].id : null;
+}
+
+async function finishReply(id, { status, waMessageId = null, error = null }) {
+  await pool.query(`UPDATE outbound_replies SET status=$2, wa_message_id=$3, error=$4 WHERE id=$1`, [
+    id, status, waMessageId, error ? String(error).slice(0, 500) : null,
+  ]);
+}
+
+// Na een antwoord: alle berichten van dit nummer tot nu toe als gelezen en beantwoord.
+async function markInboundReplied(phone) {
+  await pool.query(
+    `UPDATE inbound_messages SET replied_at=now(), read_at=COALESCE(read_at, now())
+      WHERE phone=$1 AND replied_at IS NULL AND received_at <= now()`,
+    [phone]
+  );
+}
+
+async function markInboundRead(phone) {
+  const r = await pool.query(`UPDATE inbound_messages SET read_at=now() WHERE phone=$1 AND read_at IS NULL`, [phone]);
+  return r.rowCount;
+}
+
+// De 40 nummers met de nieuwste berichten (laatste 90 dagen), met onze antwoorden en of ze afgemeld zijn.
+async function getInbox() {
+  const inbound = await pool.query(`
+    WITH phones AS (
+      SELECT phone, MAX(received_at) AS last FROM inbound_messages
+       WHERE received_at > now() - interval '90 days'
+       GROUP BY phone ORDER BY last DESC LIMIT 40
+    )
+    SELECT i.id, i.phone, i.phone_masked, i.profile_name, i.type, i.text, i.is_opt_out, i.checkout_name, i.product,
+           i.received_at, i.read_at, i.replied_at
+      FROM inbound_messages i JOIN phones p ON p.phone = i.phone
+     WHERE i.received_at > now() - interval '90 days'
+     ORDER BY i.received_at DESC, i.id DESC
+     LIMIT 2000`);
+  const phones = [...new Set(inbound.rows.map((x) => x.phone))];
+  if (!phones.length) return { inbound: [], replies: [], optedOut: [], unread: 0 };
+  const replies = await pool.query(
+    `SELECT id, phone, text, status, error, created_at FROM outbound_replies
+      WHERE phone = ANY($1::text[]) AND created_at > now() - interval '90 days'
+      ORDER BY created_at DESC LIMIT 2000`,
+    [phones]
+  );
+  const opt = await pool.query(`SELECT phone FROM opt_outs WHERE phone = ANY($1::text[])`, [phones]);
+  const unread = await pool.query(`SELECT COUNT(*)::int AS n FROM inbound_messages WHERE read_at IS NULL`);
+  return { inbound: inbound.rows, replies: replies.rows, optedOut: opt.rows.map((x) => x.phone), unread: unread.rows[0]?.n || 0 };
+}
+
 // ---------- Dashboard ----------
 
 async function getStats() {
@@ -342,5 +480,12 @@ module.exports = {
   registerClick,
   isOptedOut,
   addOptOut,
+  saveInbound,
+  lastInboundAt,
+  claimReply,
+  finishReply,
+  markInboundReplied,
+  markInboundRead,
+  getInbox,
   getStats,
 };

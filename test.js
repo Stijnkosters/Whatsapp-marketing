@@ -24,9 +24,13 @@ delete process.env.SHOPIFY_API_VERSION;
 delete process.env.META_API_VERSION;
 delete process.env.TEMPLATE_KORTING;
 delete process.env.TEMPLATE_ZONDER;
+// Mail-seintje standaard uit in de tests (geen SMTP); tests die mail nodig hebben zetten nep-waarden.
+for (const k of ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM", "NOTIFY_EMAIL"]) delete process.env[k];
 
 const { DEFAULT_SETTINGS, mergeSettings, sanitizeSettings } = require("./settings");
 const R = require("./recovery");
+const N = require("./notify");
+const I = require("./inbox");
 
 // ---------- Nep-database ----------
 
@@ -34,7 +38,7 @@ const R = require("./recovery");
 const MAYBE_DELIVERED = ["sent", "pending", "unknown"];
 
 function memDb(settings) {
-  const st = { settings: mergeSettings(settings), rows: [], links: [], optOuts: new Map(), settingsReads: 0, locked: false };
+  const st = { settings: mergeSettings(settings), rows: [], links: [], optOuts: new Map(), settingsReads: 0, locked: false, inbound: [], replies: [] };
   return {
     st,
     async getSettings() { st.settingsReads++; return mergeSettings(st.onSettingsRead ? st.onSettingsRead(st.settingsReads, st.settings) : st.settings); },
@@ -55,7 +59,10 @@ function memDb(settings) {
     async markSent(id, n, wa) { Object.assign(st.rows.find((r) => r.checkoutId === id && r.reminder === n), { status: "sent", wa }); },
     async markUnknown(id, n, error) { Object.assign(st.rows.find((r) => r.checkoutId === id && r.reminder === n), { status: "unknown", error, at: Date.now() }); },
     async markFailed(id, n, error) { Object.assign(st.rows.find((r) => r.checkoutId === id && r.reminder === n), { status: "failed", error }); },
-    async markFailedByWaId(wa, error) { const r = st.rows.find((x) => x.wa === wa); if (r) Object.assign(r, { status: "failed", error }); },
+    async markFailedByWaId(wa, error) {
+      const r = st.rows.find((x) => x.wa === wa); if (r) Object.assign(r, { status: "failed", error });
+      const a = st.replies.find((x) => x.wa_message_id === wa); if (a) Object.assign(a, { status: "failed", error });
+    },
     async markRecovered(id, at, amount) { for (const r of st.rows) if (r.checkoutId === id && r.status === "sent") Object.assign(r, { recoveredAt: at, amount }); },
     async getOrCreateLink(id, n, url) {
       let l = st.links.find((x) => x.checkoutId === id && x.reminder === n);
@@ -65,6 +72,38 @@ function memDb(settings) {
     },
     async isOptedOut(phone) { return st.optOuts.has(phone); },
     async addOptOut(phone, masked, source) { if (!st.optOuts.has(phone)) st.optOuts.set(phone, source); },
+    // Klantberichten: zelfde regels als db.js (uniek op wa_message_id, koppeling via context.id of laatste herinnering).
+    async saveInbound(m) {
+      if (st.failSaveInbound) throw new Error("database weg");
+      if (st.inbound.some((x) => x.wa_message_id === m.waMessageId)) return { isNew: false };
+      let link = m.contextId ? st.rows.find((r) => r.wa === m.contextId) : null;
+      if (!link) {
+        link = st.rows
+          .filter((r) => r.phoneHash === m.phoneHash && MAYBE_DELIVERED.includes(r.status) && r.at <= new Date(m.receivedAt).getTime() + 60000)
+          .sort((a, b) => b.at - a.at)[0];
+      }
+      const row = {
+        id: st.inbound.length + 1, wa_message_id: m.waMessageId, phone: m.phone, phone_masked: m.phoneMasked,
+        profile_name: m.profileName, type: m.type, text: m.text, is_opt_out: m.isOptOut, received_at: m.receivedAt,
+        read_at: m.readAt, replied_at: null, checkout_name: link?.checkoutName || null, product: link?.product || null,
+      };
+      st.inbound.push(row);
+      return { isNew: true, id: row.id, checkoutName: row.checkout_name, product: row.product };
+    },
+    async lastInboundAt(phone, excluded = []) {
+      const t = st.inbound.filter((x) => x.phone === phone && !excluded.includes(x.type)).map((x) => new Date(x.received_at).getTime());
+      return t.length ? Math.max(...t) : null;
+    },
+    async claimReply(m) {
+      if (st.replies.some((r) => r.client_id === m.clientId)) return null;
+      const r = { id: st.replies.length + 1, client_id: m.clientId, phone: m.phone, text: m.text, status: "pending", created_at: new Date().toISOString() };
+      st.replies.push(r);
+      return r.id;
+    },
+    async finishReply(id, { status, waMessageId = null, error = null }) { Object.assign(st.replies.find((r) => r.id === id), { status, wa_message_id: waMessageId, error }); },
+    async markInboundReplied(phone) {
+      for (const x of st.inbound) if (x.phone === phone && !x.replied_at) { x.replied_at = new Date().toISOString(); x.read_at = x.read_at || x.replied_at; }
+    },
   };
 }
 
@@ -111,9 +150,11 @@ function resetWorld(settings = {}) {
     sends: [],
     calls: [],
     queries: [],
+    mails: [],
   };
   const db = memDb({ enabled: true, testMode: false, activeSince: iso(2 * DAY), ...settings });
-  R._setTestHooks({ db, sleep: async () => {} });
+  // Standaard een nep-mailer die alleen onthoudt wat er gemaild zou worden.
+  R._setTestHooks({ db, sleep: async () => {}, notify: { notifyInbound: async (m) => { world.mails.push(m); return { sent: true }; } } });
   return db;
 }
 
@@ -147,6 +188,7 @@ global.fetch = async (url, init = {}) => {
     if (world.metaUnclear === "500") { world.unclearSends++; return json({ error: { code: 131000, message: "Something went wrong" } }, 500); }
     if (world.metaUnclear === "geen-id") { world.unclearSends++; return json({ messaging_product: "whatsapp" }); }
     if (world.metaError) return json({ error: world.metaError }, 400);
+    if (body.type === "text" && world.textError) return json({ error: world.textError }, 400);
     world.sends.push(body);
     return json({ messages: [{ id: "wamid.TEST" + world.sends.length }] });
   }
@@ -721,6 +763,302 @@ test("afmeldknop met andere knoptekst, keuze uit een lijst en bijschrift bij een
     { from: "31633333333", type: "interactive", interactive: { type: "list_reply", list_reply: { id: "x", title: "Afmelden" } } },
   ] } }] }] });
   assert.deepEqual([...db.st.optOuts.keys()].sort(), ["31611111111", "31622222222", "31633333333"]);
+});
+
+// ---------- Berichten van klanten (21 nov): opslaan, antwoorden binnen 24 uur, mail-seintje ----------
+
+const secs = (msAgo) => String(Math.floor((Date.now() - msAgo) / 1000));
+const HOUR = 3600000;
+const inMsg = (o = {}) => ({
+  id: o.id || "wamid.IN" + Math.random().toString(36).slice(2, 10),
+  from: o.from || "31612345678",
+  timestamp: o.timestamp || secs(o.agoMs ?? 60000),
+  type: o.type || "text",
+  ...(o.type && o.type !== "text" ? {} : { text: { body: o.body ?? "Is er ook een zwarte?" } }),
+  ...(o.extra || {}),
+});
+const hook = (messages, contacts) => ({ entry: [{ changes: [{ value: { messaging_product: "whatsapp", contacts, messages } }] }] });
+const signed = (body, secret = "test-app-secret") => {
+  const raw = Buffer.from(JSON.stringify(body));
+  return { raw, sig: "sha256=" + crypto.createHmac("sha256", secret).update(raw).digest("hex") };
+};
+
+// Alles wat de app logt opvangen, om te controleren dat er geen volledig nummer in staat.
+async function captureLogs(fn) {
+  const lines = [];
+  const keep = { log: console.log, error: console.error };
+  console.log = (...a) => lines.push(a.join(" "));
+  console.error = (...a) => lines.push(a.join(" "));
+  try { await fn(); } finally { Object.assign(console, keep); }
+  return lines.join("\n");
+}
+
+test("klantbericht wordt opgeslagen (naam, tekst, koppeling aan de herinnering); dubbele webhook = één regel en één mail", async () => {
+  const db = resetWorld();
+  checkout({ phone: "06 12345678" });
+  await R.runRecovery();
+  assert.equal(world.sends.length, 1); // herinnering → wamid.TEST1
+  const body = hook(
+    [inMsg({ id: "wamid.IN1", body: "Is er ook een zwarte?", extra: { context: { from: "31600000000", id: "wamid.TEST1" } } })],
+    [{ wa_id: "31612345678", profile: { name: "Jan Jansen" } }]
+  );
+  const { raw, sig } = signed(body);
+  let logs = await captureLogs(async () => {
+    assert.equal(await R.webhookStatus(raw, sig, body, "test-app-secret"), 200);
+  });
+  assert.equal(db.st.inbound.length, 1);
+  const m = db.st.inbound[0];
+  assert.equal(m.phone, "31612345678");
+  assert.equal(m.profile_name, "Jan Jansen");
+  assert.equal(m.text, "Is er ook een zwarte?");
+  assert.equal(m.type, "text");
+  assert.equal(m.read_at, null);
+  assert.equal(m.is_opt_out, false);
+  assert.equal(m.checkout_name, db.st.rows[0].checkoutName);
+  assert.equal(m.product, "DiagMax");
+  await new Promise((r) => setImmediate(r));
+  assert.equal(world.mails.length, 1);
+  assert.equal(world.mails[0].checkoutName, db.st.rows[0].checkoutName);
+  assert.ok(!logs.includes("31612345678"), "volledig nummer in de log");
+
+  // Meta stuurt hetzelfde bericht nog een keer: 200, maar geen tweede regel en geen tweede mail.
+  logs += await captureLogs(async () => {
+    assert.equal(await R.webhookStatus(raw, sig, body, "test-app-secret"), 200);
+  });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(db.st.inbound.length, 1);
+  assert.equal(world.mails.length, 1);
+  assert.ok(!logs.includes("31612345678"), "volledig nummer in de log");
+  // Geen opt-out door een gewone vraag.
+  assert.equal(db.st.optOuts.size, 0);
+});
+
+test("berichten zonder tekst krijgen een leesbaar label; zonder id van Meta toch geen dubbele regel", async () => {
+  const db = resetWorld();
+  const msgs = [
+    inMsg({ id: "a1", type: "image", extra: { image: { id: "m1", caption: "kapot aangekomen" } } }),
+    inMsg({ id: "a2", type: "audio", extra: { audio: { id: "m2", voice: true } } }),
+    inMsg({ id: "a3", type: "document", extra: { document: { id: "m3", filename: "factuur.pdf" } } }),
+    inMsg({ id: "a4", type: "location", extra: { location: { latitude: 52, longitude: 6, name: "Goor" } } }),
+    inMsg({ id: "a5", type: "sticker", extra: { sticker: { id: "m5" } } }),
+    inMsg({ id: "a6", type: "reaction", extra: { reaction: { message_id: "wamid.X", emoji: "👍" } } }),
+    inMsg({ id: "a7", type: "button", extra: { button: { text: "Naar mijn winkelwagen", payload: "x" } } }),
+    inMsg({ id: "a8", body: "Hoi‮evil\u0007 daar" }),
+  ];
+  const res = await R.handleWebhook(hook(msgs));
+  await Promise.all(res.mails);
+  assert.deepEqual(db.st.inbound.map((x) => x.text), [
+    "[foto] kapot aangekomen", "[spraakbericht]", "[document: factuur.pdf]", "[locatie: Goor]", "[sticker]", "[reactie 👍]",
+    "Naar mijn winkelwagen", "Hoievil daar",
+  ]);
+  // Een duimpje is gelezen en geeft geen mail; de rest wel.
+  assert.ok(db.st.inbound.find((x) => x.type === "reaction").read_at);
+  assert.equal(world.mails.length, 7);
+
+  const noId = { from: "31687654321", timestamp: secs(1000), type: "text", text: { body: "zonder id" } };
+  await R.handleWebhook(hook([noId]));
+  await R.handleWebhook(hook([noId]));
+  assert.equal(db.st.inbound.filter((x) => x.phone === "31687654321").length, 1);
+});
+
+test("afmelding blijft werken: knop en 'stop' worden afgemeld, als afmelding opgeslagen, en geven geen mail", async () => {
+  const db = resetWorld();
+  const res = await R.handleWebhook(hook([
+    inMsg({ id: "o1", from: "31611111111", type: "button", extra: { button: { payload: R.OPT_OUT_PAYLOAD, text: "Geen berichten meer" } } }),
+    inMsg({ id: "o2", from: "31622222222", body: "Stop!" }),
+  ]));
+  await Promise.all(res.mails);
+  assert.equal(res.optOuts, 2);
+  assert.deepEqual([...db.st.optOuts.keys()].sort(), ["31611111111", "31622222222"]);
+  assert.deepEqual(db.st.inbound.map((x) => x.is_opt_out), [true, true]);
+  assert.ok(db.st.inbound[0].read_at, "knop-afmelding hoeft niet gelezen te worden");
+  assert.equal(db.st.inbound[1].read_at, null, "getypte afmelding blijft ongelezen (kan een vraag bevatten)");
+  assert.equal(world.mails.length, 0);
+  checkout({ phone: "06 11111111", customerId: "gid://shopify/Customer/1" });
+  checkout({ phone: "06 22222222", customerId: "gid://shopify/Customer/2" });
+  const r = await R.runRecovery();
+  assert.equal(r.skipped.optOut, 2);
+  assert.equal(world.sends.length, 0);
+});
+
+test("opslaan mislukt → 500 (Meta stuurt opnieuw), afmelding staat er dan al wel", async () => {
+  const db = resetWorld();
+  const body = hook([inMsg({ id: "f1", body: "stop" })]);
+  const { raw, sig } = signed(body);
+  db.st.failSaveInbound = true;
+  assert.equal(await R.webhookStatus(raw, sig, body, "test-app-secret"), 500);
+  assert.ok(db.st.optOuts.has("31612345678"));
+  db.st.failSaveInbound = false;
+  assert.equal(await R.webhookStatus(raw, sig, body, "test-app-secret"), 200);
+  assert.equal(db.st.inbound.length, 1);
+});
+
+test("24-uursregel: binnen 24 uur een gewoon tekstbericht (ook in testmodus en met versturen uit); daarna niet", async () => {
+  const db = resetWorld({ enabled: false, testMode: true, testPhones: [] });
+  await R.handleWebhook(hook([inMsg({ id: "w1", from: "31612345678", agoMs: 23 * HOUR, body: "Wanneer leveren jullie?" })]));
+  let r = await R.replyToCustomer({ phone: "+31 6 12345678", text: "  Morgen al!  ", clientId: "client-0001" });
+  assert.equal(r.status, 200);
+  assert.equal(world.sends.length, 1);
+  assert.deepEqual(world.sends[0], { messaging_product: "whatsapp", recipient_type: "individual", to: "31612345678", type: "text", text: { preview_url: false, body: "Morgen al!" } });
+  assert.equal(db.st.replies[0].status, "sent");
+  assert.ok(db.st.inbound[0].replied_at);
+  assert.ok(db.st.inbound[0].read_at);
+
+  // Zelfde clientId nog een keer (dubbelklik): niet nog eens versturen.
+  r = await R.replyToCustomer({ phone: "31612345678", text: "Morgen al!", clientId: "client-0001" });
+  assert.equal(r.status, 409);
+  assert.equal(r.duplicate, true);
+  assert.equal(world.sends.length, 1);
+
+  // Laatste bericht 25 uur geleden: geweigerd, en er gaat niets naar Meta.
+  await R.handleWebhook(hook([inMsg({ id: "w2", from: "31655555555", agoMs: 25 * HOUR })]));
+  r = await R.replyToCustomer({ phone: "31655555555", text: "Sorry voor de late reactie" });
+  assert.equal(r.status, 409);
+  assert.equal(r.windowClosed, true);
+  assert.equal(r.error, "Meer dan 24 uur geleden: bel of mail de klant");
+  // Alleen een duimpje binnen 24 uur opent het venster niet.
+  await R.handleWebhook(hook([inMsg({ id: "w3", from: "31655555555", agoMs: HOUR, type: "reaction", extra: { reaction: { emoji: "👍" } } })]));
+  r = await R.replyToCustomer({ phone: "31655555555", text: "Sorry voor de late reactie" });
+  assert.equal(r.status, 409);
+  // Nooit een bericht van dit nummer: geen antwoord mogelijk.
+  r = await R.replyToCustomer({ phone: "31677777777", text: "Hallo" });
+  assert.equal(r.status, 404);
+  assert.equal(world.sends.length, 1);
+
+  // Leeg of te lang: geweigerd.
+  assert.equal((await R.replyToCustomer({ phone: "31612345678", text: "   " })).status, 400);
+  assert.equal((await R.replyToCustomer({ phone: "31612345678", text: "x".repeat(4097) })).status, 400);
+  assert.equal(world.sends.length, 1);
+
+  // Het dashboard ziet hetzelfde: 23 uur = antwoorden kan, 25 uur = niet.
+  const convs = I.groupConversations(
+    [...db.st.inbound].reverse(), db.st.replies, new Set()
+  );
+  assert.equal(convs.find((c) => c.phone === "31612345678").canReply, true);
+  assert.equal(convs.find((c) => c.phone === "31655555555").canReply, false);
+  assert.equal(I.replyWindow(Date.now() - 24 * HOUR).open, false);
+  assert.equal(I.replyWindow(Date.now() - 23.9 * HOUR).open, true);
+});
+
+test("antwoord: Meta zegt 'buiten 24 uur' (131047) → venster dicht; afgemeld nummer mag een antwoord op een eigen vraag", async () => {
+  const db = resetWorld();
+  await R.handleWebhook(hook([inMsg({ id: "x1", from: "31612345678", body: "Stop, maar waar blijft mijn pakket?" })]));
+  assert.ok(db.st.optOuts.has("31612345678"));
+  let r = await R.replyToCustomer({ phone: "31612345678", text: "Je pakket komt morgen." });
+  assert.equal(r.status, 200, "keuze: een afgemeld nummer mag een antwoord op een eigen vraag");
+  world.textError = { code: 131047, message: "Re-engagement message" };
+  r = await R.replyToCustomer({ phone: "31612345678", text: "Nog iets" });
+  assert.equal(r.status, 409);
+  assert.equal(r.windowClosed, true);
+  assert.equal(db.st.replies[1].status, "failed");
+  // Meta meldt later via de webhook dat een antwoord mislukte → status mislukt.
+  await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: db.st.replies[0].wa_message_id, status: "failed", recipient_id: "31612345678", errors: [{ code: 131026, title: "undeliverable" }] }] } }] }] });
+  assert.equal(db.st.replies[0].status, "failed");
+});
+
+test("mail-seintje uit zonder SMTP-instellingen: geen mail, geen fout, dashboard ziet 'uit'", async () => {
+  let made = 0;
+  N._setTestHooks({ createTransport: () => { made++; return { sendMail: async () => {} }; } });
+  const st = N.mailStatus();
+  assert.equal(st.on, false);
+  assert.deepEqual(st.missing, ["SMTP_HOST", "SMTP_USER", "SMTP_PASS"]);
+  assert.equal(st.to, "info@drivemax.nl");
+
+  const db = resetWorld();
+  R._setTestHooks({ notify: N });
+  const body = hook([inMsg({ id: "m1" })]);
+  const { raw, sig } = signed(body);
+  let res;
+  const logs = await captureLogs(async () => {
+    assert.equal(await R.webhookStatus(raw, sig, body, "test-app-secret"), 200);
+    res = await R.handleWebhook(hook([inMsg({ id: "m2" })]));
+    assert.deepEqual(await Promise.all(res.mails), [{ sent: false, reason: "uit" }]);
+  });
+  assert.equal(made, 0);
+  assert.equal(db.st.inbound.length, 2);
+  assert.match(logs, /geen mail-seintje \(uit: SMTP_HOST, SMTP_USER, SMTP_PASS\)/);
+  assert.equal((await N.sendTestMail()).sent, false);
+});
+
+test("mail-seintje: juiste inhoud; een mislukte mail breekt de webhook niet (Meta krijgt 200, bericht staat erin)", async () => {
+  Object.assign(process.env, { SMTP_HOST: "smtp.gmail.com", SMTP_PORT: "465", SMTP_USER: "info@drivemax.nl", SMTP_PASS: "abcd efgh ijkl mnop" });
+  try {
+    const sent = [];
+    let opts = null;
+    N._setTestHooks({ createTransport: (o) => { opts = o; return { sendMail: async (m) => { sent.push(m); return { messageId: "x" }; } }; } });
+    assert.equal(N.mailStatus().on, true);
+    const db = resetWorld();
+    R._setTestHooks({ notify: N });
+    checkout({ phone: "06 12345678" });
+    await R.runRecovery();
+    let res;
+    const logs = await captureLogs(async () => {
+      res = await R.handleWebhook(hook([inMsg({ id: "s1", agoMs: 0, body: "Past dit op mijn auto?\nGroet" })], [{ wa_id: "31612345678", profile: { name: "Jan\nBcc: x@y.nl" } }]));
+      await Promise.all(res.mails);
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(opts.auth.pass, "abcdefghijklmnop"); // spaties van Google eruit
+    assert.equal(opts.secure, true);
+    assert.equal(sent[0].to, "info@drivemax.nl");
+    assert.equal(sent[0].subject, "WhatsApp van Jan Bcc: x@y.nl (5678)"); // geen regeleinde in het onderwerp
+    assert.match(sent[0].text, /Past dit op mijn auto\?\nGroet/);
+    assert.match(sent[0].text, /Nummer: \+31612345678/);
+    assert.match(sent[0].text, new RegExp(`Winkelwagen: ${db.st.rows[0].checkoutName} · DiagMax`));
+    assert.match(sent[0].text, /https:\/\/go\.example\.test/);
+    assert.ok(!logs.includes("31612345678"), "volledig nummer in de log");
+    assert.ok(!logs.includes("abcd"), "wachtwoord in de log");
+
+    // Mailserver weigert (async fout) en mailer kapot (sync fout): webhook blijft 200, bericht opgeslagen.
+    for (const broken of [
+      () => ({ sendMail: async () => { throw Object.assign(new Error("Invalid login"), { code: "EAUTH" }); } }),
+      () => { throw new Error("transport stuk"); },
+    ]) {
+      N._setTestHooks({ createTransport: broken });
+      const id = "s" + Math.random().toString(36).slice(2, 8);
+      const body = hook([inMsg({ id, from: "31699999999" })]);
+      const { raw, sig } = signed(body);
+      const before = db.st.inbound.length;
+      const logs2 = await captureLogs(async () => {
+        assert.equal(await R.webhookStatus(raw, sig, body, "test-app-secret"), 200);
+        await new Promise((r) => setTimeout(r, 5));
+      });
+      assert.equal(db.st.inbound.length, before + 1);
+      assert.match(logs2, /mail-seintje mislukt/);
+      assert.ok(!logs2.includes("31699999999"), "volledig nummer in de log");
+      assert.ok(!logs2.includes("abcdefgh"), "wachtwoord in de log");
+    }
+    // Ook als de mailmodule zelf een fout gooit (buiten notify om) blijft het 200.
+    R._setTestHooks({ notify: { notifyInbound: () => { throw new Error("kapot"); } } });
+    const body = hook([inMsg({ id: "s-last", from: "31688888888" })]);
+    const { raw, sig } = signed(body);
+    await captureLogs(async () => {
+      assert.equal(await R.webhookStatus(raw, sig, body, "test-app-secret"), 200);
+      await new Promise((r) => setTimeout(r, 5));
+    });
+    assert.ok(db.st.inbound.some((x) => x.wa_message_id === "s-last"));
+  } finally {
+    for (const k of ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS"]) delete process.env[k];
+    N._setTestHooks({ createTransport: null });
+  }
+});
+
+test("gesprekken: nieuwste eerst, ongelezen geteld, antwoorden in het gesprek, afgemeld zichtbaar", () => {
+  const now = Date.now();
+  const inbound = [
+    { id: 3, phone: "31622222222", phone_masked: "3162•••222", profile_name: "Piet", type: "text", text: "nieuw", received_at: new Date(now - 60000).toISOString(), read_at: null },
+    { id: 2, phone: "31611111111", phone_masked: "3161•••111", profile_name: "Jan", type: "text", text: "tweede", received_at: new Date(now - 2 * HOUR).toISOString(), read_at: null, checkout_name: "#12", product: "DiagMax" },
+    { id: 1, phone: "31611111111", phone_masked: "3161•••111", profile_name: null, type: "text", text: "eerste", received_at: new Date(now - 3 * HOUR).toISOString(), read_at: new Date().toISOString() },
+  ];
+  const replies = [{ id: 1, phone: "31611111111", text: "antwoord", status: "sent", created_at: new Date(now - 2.5 * HOUR).toISOString() }];
+  const c = I.groupConversations(inbound, replies, new Set(["31611111111"]), { now });
+  assert.deepEqual(c.map((x) => x.phone), ["31622222222", "31611111111"]);
+  const jan = c[1];
+  assert.equal(jan.unread, 1);
+  assert.equal(jan.profileName, "Jan");
+  assert.equal(jan.checkoutName, "#12");
+  assert.equal(jan.optedOut, true);
+  assert.deepEqual(jan.items.map((x) => `${x.dir}:${x.text}`), ["in:eerste", "out:antwoord", "in:tweede"]);
+  assert.equal(jan.canReply, true);
 });
 
 test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook na de extra tests)", () => {

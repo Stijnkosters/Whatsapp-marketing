@@ -2,8 +2,9 @@
  * Drivemax Recovery — Railway app (platte bestandsstructuur)
  * - Dashboard op / (met wachtwoord)
  * - Korte doorstuurlink op /r/:code (publiek, dit is de link achter de knop in het bericht)
- * - Meta-webhook op /webhook (publiek, vangt afmeldingen en mislukte berichten op)
- * - API: /api/overview, /api/settings, /api/run
+ * - Meta-webhook op /webhook (publiek, alleen met handtekening van Meta: afmeldingen, mislukte
+ *   berichten, en berichten van klanten → opslaan + mail-seintje)
+ * - API: /api/overview, /api/settings, /api/run, /api/messages (Berichten: lezen, gelezen, antwoorden)
  * - Cron: elke 5 min een run (bericht gaat dus 15–20 min na verlaten de deur uit)
  */
 const express = require("express");
@@ -13,8 +14,10 @@ const crypto = require("crypto");
 const db = require("./db");
 const { sanitizeSettings, allowedCountries } = require("./settings");
 const {
-  runRecovery, getRecovered, getDiscountInfo, webhookStatus, missingConfig, getLastRun, normalizePhone,
+  runRecovery, getRecovered, getDiscountInfo, webhookStatus, missingConfig, getLastRun, normalizePhone, replyToCustomer,
 } = require("./recovery");
+const { groupConversations } = require("./inbox");
+const { mailStatus, sendTestMail } = require("./notify");
 
 const app = express();
 app.set("trust proxy", true);
@@ -90,6 +93,7 @@ app.use((req, res, next) => {
     const i = decoded.indexOf(":");
     if (i > 0 && sameText(decoded.slice(0, i), USER) && sameText(decoded.slice(i + 1), PASS)) {
       failedLogins.delete(ip);
+      req.adminUser = USER;
       return next();
     }
     const n = f && Date.now() - f.at < 15 * 60000 ? f.n + 1 : 1;
@@ -104,12 +108,19 @@ app.use((req, res, next) => {
 // geen JSON-verzoek naar ons sturen zonder toestemming (CORS), en een gewoon formulier wel:
 // dat weigeren we hier.
 app.use("/api", (req, res, next) => {
+  // Klantgegevens (berichten, nummers) niet in een browsercache laten staan.
+  res.set("Cache-Control", "no-store");
   if (req.method !== "GET" && !req.is("application/json")) return res.status(415).json({ error: "Alleen JSON" });
   next();
 });
 
-// Dashboard (index.html staat in de root van de repo)
-app.get("/", (req, res) => res.sendFile(path.join(__dirname, "index.html")));
+// Dashboard (index.html staat in de root van de repo). Niet in een frame van een andere site te laden.
+app.get("/", (req, res) => {
+  res.set("X-Frame-Options", "DENY");
+  res.set("Content-Security-Policy", "frame-ancestors 'none'");
+  res.set("Cache-Control", "no-store");
+  res.sendFile(path.join(__dirname, "index.html"));
+});
 
 // ---------- API ----------
 
@@ -165,7 +176,7 @@ app.get("/api/overview", async (req, res) => {
     ]);
     res.json({
       settings, stats, recovered, discount,
-      config: { missing, webhookSecret: !!process.env.META_APP_SECRET, verifyToken: !!process.env.META_VERIFY_TOKEN },
+      config: { missing, webhookSecret: !!process.env.META_APP_SECRET, verifyToken: !!process.env.META_VERIFY_TOKEN, mail: mailStatus() },
       allowedCountries: allowedCountries(),
       lastRun: getLastRun(),
       now: new Date().toISOString(),
@@ -184,6 +195,61 @@ app.post("/api/settings", async (req, res) => {
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
+});
+
+// ---------- Berichten van klanten ----------
+
+const phoneParam = (v) => {
+  const p = String(v || "").replace(/\D/g, "");
+  return /^\d{8,15}$/.test(p) ? p : null;
+};
+
+// Gesprekken (nieuwste eerst), met per gesprek of er nog binnen 24 uur geantwoord mag worden.
+app.get("/api/messages", async (req, res) => {
+  try {
+    const inbox = await db.getInbox();
+    res.json({
+      conversations: groupConversations(inbox.inbound, inbox.replies, new Set(inbox.optedOut)),
+      unread: inbox.unread,
+      mail: mailStatus(),
+      now: new Date().toISOString(),
+    });
+  } catch (e) {
+    console.error("Berichten laden mislukt:", e.message);
+    res.status(500).json({ error: "Berichten laden mislukt" });
+  }
+});
+
+// Alle berichten van één nummer op gelezen.
+app.post("/api/messages/read", async (req, res) => {
+  const phone = phoneParam(req.body?.phone);
+  if (!phone) return res.status(400).json({ error: "Ongeldig nummer" });
+  try {
+    const n = await db.markInboundRead(phone);
+    res.json({ ok: true, marked: n });
+  } catch (e) {
+    console.error("Gelezen zetten mislukt:", e.message);
+    res.status(500).json({ error: "Gelezen zetten mislukt" });
+  }
+});
+
+// Antwoord sturen (alleen binnen 24 uur na het laatste klantbericht; de server controleert dat zelf).
+app.post("/api/messages/reply", async (req, res) => {
+  try {
+    const r = await replyToCustomer({
+      phone: req.body?.phone, text: req.body?.text, clientId: req.body?.clientId, sentBy: req.adminUser,
+    });
+    res.status(r.status).json(r);
+  } catch (e) {
+    console.error("Antwoord versturen mislukt:", e.message);
+    res.status(500).json({ error: "Antwoord versturen mislukt" });
+  }
+});
+
+// Testmail om het mail-seintje te controleren (gaat naar NOTIFY_EMAIL).
+app.post("/api/notify/test", async (req, res) => {
+  const r = await sendTestMail();
+  res.status(r.sent ? 200 : 400).json(r);
 });
 
 // ?dry=1 → proefrun: laat zien wat er verstuurd zou worden, verstuurt niets.
@@ -214,6 +280,8 @@ const PORT = process.env.PORT || 3000;
     { timezone: "Europe/Amsterdam" }
   );
   app.listen(PORT, () => console.log(`Drivemax Recovery live op poort ${PORT}`));
+  const mail = mailStatus();
+  console.log(mail.on ? `Mail-seintje aan (naar ${mail.to}).` : `Mail-seintje uit: ${mail.missing.join(", ")} ontbreekt.`);
   subscribeAppToWaba().catch((e) => console.error("WABA-koppeling mislukt:", e.message));
 })();
 

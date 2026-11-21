@@ -18,6 +18,11 @@ geldig is (standaard minstens 24 uur, instelbaar). Zet je de code daarna zelf ui
 
 Een tweede herinnering zit er nog in, maar staat standaard **uit**.
 
+**Berichten van klanten (sinds 21 nov):** antwoordt een klant op de herinnering, of appt iemand het
+nummer zelf, dan staat dat bericht in het dashboard onder **Berichten** en gaat er een kort mailtje naar
+**info@drivemax.nl**. Binnen 24 uur na het laatste bericht van de klant kun je vanuit het dashboard
+gewoon terugschrijven (zie stap 7).
+
 ---
 
 ## Wie doet wat
@@ -83,7 +88,8 @@ Zonder webhook komt de afmeldknop nooit binnen.
 - [ ] `META_VERIFY_TOKEN` = zelf een willekeurige lange tekst verzinnen, in Railway zetten
 - [ ] Meta-app → WhatsApp → Configuration → Webhook → Callback URL `https://go.drivemax.nl/webhook`,
       Verify token = dezelfde tekst → **Verify and save** (de app moet dan al draaien)
-- [ ] Abonneer op het veld **`messages`** (en **`user_preferences`** als Meta dat aanbiedt)
+- [ ] Abonneer op het veld **`messages`** (en **`user_preferences`** als Meta dat aanbiedt). Via `messages`
+      komen ook de gewone berichten van klanten binnen (dashboard → Berichten)
 - [ ] Claude hangt de app aan de WABA (`subscribed_apps`) zodra de token in Railway staat
 
 ## Stap 3 — Templates indienen (Claude, in WhatsApp Manager)
@@ -197,6 +203,11 @@ Variables in Railway:
 | `PUBLIC_URL` | Claude | `https://go.drivemax.nl` |
 | `ADMIN_USER` | Claude | `stijn` |
 | `ADMIN_PASSWORD` | Stijn | sterk wachtwoord voor het dashboard |
+| `SMTP_HOST` | Claude | `smtp.gmail.com` (mail-seintje, zie stap 7) |
+| `SMTP_PORT` | Claude | `465` |
+| `SMTP_USER` | Claude | `info@drivemax.nl` |
+| `SMTP_PASS` | Stijn | Google-app-wachtwoord van info@drivemax.nl (stap 7) |
+| `NOTIFY_EMAIL` | optioneel | waar het seintje heen gaat; standaard `info@drivemax.nl` |
 
 Optioneel (alleen zetten om af te wijken): `SHOPIFY_API_VERSION` (standaard `2026-10`, volgens Shopify
 bruikbaar tot 16 okt 2027), `META_API_VERSION` (standaard `v26.0`), `TEMPLATE_KORTING`,
@@ -236,6 +247,50 @@ Na de eerste start staat **versturen uit** en **testmodus aan**. Er gaat dus nie
 
 Terug naar CK kan altijd: ons **Versturen aan** uit, CK weer aan.
 
+## Stap 7 — Berichten van klanten: dashboard + mail-seintje
+
+Elk bericht dat een klant naar het WhatsApp-nummer stuurt (antwoord op de herinnering, of zelf geappt)
+komt binnen via de webhook (veld `messages`, stap 2) en staat in het dashboard onder **Berichten**:
+nieuwste gesprek bovenaan, ongelezen met een groene rand, met naam (zoals de klant hem in WhatsApp heeft),
+nummer, tekst, tijd en bij welke winkelwagen het hoort (als de klant een herinnering kreeg).
+Foto's, spraakberichten en dergelijke staan er als `[foto]`, `[spraakbericht]` enz.; die zelf bekijken
+kan (nog) niet in het dashboard.
+
+**Antwoorden:** typ in het gesprek je antwoord en klik **Versturen** (of Ctrl/Cmd+Enter). Dat gaat als
+gewoon WhatsApp-bericht. Meta staat dat alleen toe **binnen 24 uur na het laatste bericht van de klant**;
+daarna is het veld dicht met "Meer dan 24 uur geleden: bel of mail de klant". De app controleert dat zelf
+nog eens vóór het versturen. Testmodus en de hoofdschakelaar gelden niet voor antwoorden (het is altijd een
+antwoord aan iemand die zelf appte). Ook een klant die zich afmeldde voor herinneringen kan een antwoord op
+zijn eigen vraag krijgen; het dashboard laat dan zien dat hij afgemeld is.
+
+**Mail-seintje:** per nieuw bericht een kort mailtje naar `NOTIFY_EMAIL` (standaard info@drivemax.nl) met
+het bericht, het volledige nummer, de winkelwagen en een link naar het dashboard. Geen mail bij een
+afmelding ("stop", afmeldknop) of alleen een duimpje. Staan de SMTP-instellingen er niet, dan gaat er
+geen mail en staat er in het dashboard "mail-seintje uit"; de berichten komen dan wel in het dashboard.
+Lukt een mail niet, dan staat het bericht toch in het dashboard (alleen een regel in Railway → Logs).
+
+### Gmail-app-wachtwoord voor info@drivemax.nl (Stijn)
+
+Een app-wachtwoord is een apart wachtwoord van 16 letters, alleen voor deze app. Je gewone wachtwoord
+komt nergens.
+
+- [ ] Log in op https://myaccount.google.com met **info@drivemax.nl**
+- [ ] **Beveiliging** → **Verificatie in 2 stappen** moet **aan** staan (anders bestaat de optie niet)
+- [ ] Ga naar https://myaccount.google.com/apppasswords (of: Beveiliging → zoek op "App-wachtwoorden")
+- [ ] Naam: `WhatsApp-dashboard` → **Maken** → Google toont 16 letters in blokjes van 4 → kopiëren
+      (de spaties mogen mee, de app haalt ze weg). Dit venster toont het maar één keer
+- [ ] Railway → project **beneficial-renewal** → service **Whatsapp-marketing** → **Variables** →
+      **New Variable** → `SMTP_PASS` = de 16 letters → opslaan → **Deploy**
+- [ ] Claude zet (geen geheimen): `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_USER=info@drivemax.nl`
+- [ ] Dashboard → **Berichten** → **Stuur testmail** → staat hij in de inbox van info@drivemax.nl? Kijk ook in Spam
+
+Zie je "App-wachtwoorden" niet: dan staat verificatie in 2 stappen uit, staat die alleen op
+beveiligingssleutels, staat Geavanceerde beveiliging aan, of (bij een werkaccount/Google Workspace) heeft
+de beheerder het uitgezet. Komt de testmail alleen bij "Verzonden" en niet in de inbox (Gmail doet dat
+soms bij een mail aan jezelf), zet dan `NOTIFY_EMAIL` op een ander adres. Wil je het seintje uitzetten:
+haal `SMTP_PASS` weg in Railway. Een nieuw app-wachtwoord maken of het oude intrekken kan op dezelfde
+Google-pagina.
+
 ---
 
 ## Opt-in: wat Meta vraagt (Stijn beslist)
@@ -270,6 +325,8 @@ WhatsApp Manager bij het nummer (nu: High).
 - Afmeldknop, opt-in, hetzelfde nummer hooguit 1x per 24 uur, aanhef zonder voornaam ("Hoi daar,")
 - Cijfers 30 dagen: verstuurd, met korting, getikt, teruggekomen (afgerekend na ons bericht), mislukt
 - **Proefrun** (verstuurt niets) en **Run nu**
+- Tabblad **Berichten**: gesprekken met klanten, knop **Gelezen**, antwoordveld (binnen 24 uur),
+  status van het mail-seintje en **Stuur testmail**
 
 ## Techniek (naslag)
 
@@ -302,10 +359,19 @@ WhatsApp Manager bij het nummer (nu: High).
   en verstuurt hij ook niets. De app antwoordt Meta pas "ok" als de afmelding is opgeslagen; lukt dat
   niet, dan probeert Meta het opnieuw
 - Dashboard: wijzigingen alleen als JSON vanaf het dashboard zelf; na 20 foute logins 15 minuten op slot
-- Telefoonnummers worden gemaskeerd getoond (3161•••678)
+- Telefoonnummers worden gemaskeerd getoond (3161•••678); in de logs altijd gemaskeerd. Onder
+  **Berichten** (achter de login) en in het mail-seintje staat het volledige nummer, omdat je de klant
+  moet kunnen bellen of antwoorden
+- Berichten van klanten: opgeslagen in de tabel `inbound_messages`; komt hetzelfde bericht twee keer van
+  Meta, dan staat het er één keer in en gaat er één mail. De app antwoordt Meta pas "ok" als het bericht is
+  opgeslagen; het mail-seintje gaat daarna los en kan dat nooit laten mislukken. Antwoorden staan in
+  `outbound_replies`; een dubbelklik op Versturen gaat er maar één keer uit. Mislukt een antwoord volgens
+  Meta, dan staat er "MISLUKT" bij in het gesprek
+- 24-uursregel: de app rekent vanaf het tijdstip dat Meta bij het klantbericht meegeeft, met 2 minuten
+  marge. Een duimpje of systeemmelding telt niet als klantbericht
 - Tests: `npm test` (Shopify en Meta nagebootst, er gaat niets de deur uit)
 
-## Bronnen (nagekeken 23 okt 2026)
+## Bronnen (nagekeken 23 okt 2026; de drie over berichten en app-wachtwoorden op 21 nov 2026)
 
 - Shopify API-versies: https://shopify.dev/docs/api/usage/versioning
 - Shopify-app voor je eigen winkel (client credentials, `shop_not_permitted`): https://shopify.dev/docs/apps/build/authentication-authorization/client-credentials-grant
@@ -315,5 +381,7 @@ WhatsApp Manager bij het nummer (nu: High).
 - Deelbare kortingslink: https://help.shopify.com/en/manual/discounts/managing-discount-codes/sharing-discount-codes
 - Meta API-versies: https://developers.facebook.com/docs/graph-api/changelog
 - Meta opt-in en kwaliteit: https://developers.facebook.com/docs/whatsapp/overview/getting-opt-in
-- Meta foutcodes (131050): https://developers.facebook.com/docs/whatsapp/cloud-api/support/error-codes
+- Meta foutcodes (131050, 131047 = buiten 24 uur): https://developers.facebook.com/docs/whatsapp/cloud-api/support/error-codes
+- Meta 24-uursvenster voor gewone berichten: https://developers.facebook.com/docs/whatsapp/cloud-api/guides/send-messages#customer-service-windows
+- Google app-wachtwoorden: https://support.google.com/accounts/answer/185833
 - Meta: winkelwagen-herinnering = marketing: https://developers.facebook.com/docs/whatsapp/updates-to-pricing/new-template-guidelines
