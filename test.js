@@ -1177,6 +1177,21 @@ test("gesprekken: echte ongelezen-telling uit de database, oudere berichten geme
   assert.equal(I.receivedAt({}, now).getTime(), now);
 });
 
+test("gesprekken: veel antwoorden duwen klantberichten niet uit beeld; alle ongelezen berichten blijven zichtbaar", () => {
+  const now = Date.now();
+  const inbound = Array.from({ length: 51 }, (_, i) => ({
+    id: 51 - i, phone: "31611111111", type: "text", text: "vraag " + (51 - i),
+    received_at: new Date(now - 100 * HOUR + (51 - i) * 1000).toISOString(), read_at: null,
+  }));
+  const replies = Array.from({ length: 60 }, (_, i) => ({ id: i + 1, phone: "31611111111", text: "antwoord", status: "failed", created_at: new Date(now - i * 1000).toISOString() }));
+  const c = I.groupConversations(inbound, replies, new Set(), { now, counts: { "31611111111": { unread: 51, total: 51 } } })[0];
+  assert.equal(c.items.filter((x) => x.dir === "in").length, 51);
+  assert.equal(c.items.filter((x) => x.dir === "out").length, 60);
+  assert.equal(c.seenUpTo, 51);
+  assert.equal(c.olderHidden, 0);
+  assert.equal(c.unread, 51);
+});
+
 test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook na de extra tests)", () => {
   const allowed = [
     "https://test-shop.myshopify.com/admin/oauth/access_token",

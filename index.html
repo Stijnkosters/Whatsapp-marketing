@@ -376,6 +376,7 @@ let INBOX=null;
 const DRAFTS={};      // nummer → tekst die nog niet verstuurd is (blijft staan bij verversen)
 const CLIENT_IDS={};  // nummer → id van dit concept; zelfde id = server stuurt het maar één keer
 const SENDING={};
+const EXPANDED=new Set(); // gesprekken waarvan ook de oudere berichten getoond worden
 const tFmt=x=>new Date(x).toLocaleString("nl-NL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"});
 const newId=()=>(window.crypto&&crypto.randomUUID)?crypto.randomUUID():("id-"+Date.now().toString(36)+"-"+Math.random().toString(36).slice(2,12));
 const digits=v=>String(v||"").replace(/\D/g,"");
@@ -391,7 +392,8 @@ document.querySelectorAll(".tabs button").forEach(b=>b.onclick=()=>{showTab(b.da
 
 async function loadMessages(){
   let d;
-  try{const r=await fetch("/api/messages");d=await r.json();if(!r.ok)throw new Error(d.error||r.status)}
+  const q=EXPANDED.size?"?expand="+encodeURIComponent([...EXPANDED].join(",")):"";
+  try{const r=await fetch("/api/messages"+q);d=await r.json();if(!r.ok)throw new Error(d.error||r.status)}
   catch(e){$("inbox").innerHTML=`<div class="warn">Berichten laden mislukt: ${esc(e.message)}</div>`;return}
   INBOX=d;
   const b=$("unreadBadge");b.hidden=!d.unread;b.textContent=d.unread||"";
@@ -434,7 +436,7 @@ function renderInbox(convs){
         <div class="conv-meta">${cart} · laatste: ${tFmt(c.lastAt)}</div></div>
         ${c.unread?`<button type="button" class="mini ghost" data-read="${p}" data-seen="${Number(c.seenUpTo)||0}">Gelezen</button>`:""}
       </div>
-      ${c.olderHidden?`<div class="conv-meta">${Number(c.olderHidden)} oudere berichten niet getoond${c.unread>c.items.filter(x=>x.dir==="in"&&!x.read).length?" (waarvan een deel ongelezen)":""}.</div>`:""}
+      ${c.olderHidden?`<div class="conv-meta">${Number(c.olderHidden)} oudere (gelezen) berichten niet getoond · <button type="button" class="mini ghost" data-expand="${p}">Toon oudere berichten</button></div>`:""}
       <div class="thread">${c.items.map(bubble).join("")}</div>
       ${reply}
     </div>`;
@@ -455,6 +457,7 @@ $("inbox").addEventListener("keydown",e=>{
 });
 $("inbox").addEventListener("click",e=>{
   const r=e.target.closest("[data-read]");if(r)return markRead(r.dataset.read,r);
+  const x=e.target.closest("[data-expand]");if(x){EXPANDED.add(digits(x.dataset.expand));return loadMessages()}
   const s=e.target.closest("[data-send]");if(s)return sendReply(s.dataset.send,s);
 });
 

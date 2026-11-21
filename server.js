@@ -207,7 +207,9 @@ const phoneParam = (v) => {
 // Gesprekken (nieuwste eerst), met per gesprek of er nog binnen 24 uur geantwoord mag worden.
 app.get("/api/messages", async (req, res) => {
   try {
-    const inbox = await db.getInbox();
+    // ?expand=nummer1,nummer2: van die gesprekken ook de oudere berichten (knop "Toon oudere berichten").
+    const expand = String(req.query.expand || "").split(",").map(phoneParam).filter(Boolean).slice(0, 10);
+    const inbox = await db.getInbox(expand);
     res.json({
       conversations: groupConversations(inbox.inbound, inbox.replies, new Set(inbox.optedOut), { counts: inbox.counts }),
       unread: inbox.unread,

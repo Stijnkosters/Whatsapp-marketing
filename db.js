@@ -394,9 +394,10 @@ async function markInboundRead(phone, upToId) {
 }
 
 // Gesprekken voor het dashboard: de 40 nummers met de nieuwste berichten (laatste 90 dagen) plus
-// ALLE nummers met een ongelezen bericht (hoe oud ook), per nummer de laatste 50 berichten en
-// antwoorden. Met per nummer het echte aantal ongelezen/totaal, en of het nummer afgemeld is.
-async function getInbox() {
+// ALLE nummers met een ongelezen bericht (hoe oud ook). Per nummer de laatste 50 berichten plus
+// ALLE ongelezen berichten, en de laatste 50 antwoorden. Voor nummers in expand (knop "Toon oudere
+// berichten") tot 1000. Met per nummer het echte aantal ongelezen/totaal, en of het afgemeld is.
+async function getInbox(expand = []) {
   const inbound = await pool.query(`
     WITH phones AS (
       (SELECT phone FROM inbound_messages
@@ -412,8 +413,8 @@ async function getInbox() {
         FROM inbound_messages i JOIN phones p ON p.phone = i.phone
     )
     SELECT id, phone, phone_masked, profile_name, type, text, is_opt_out, checkout_name, product, received_at, read_at, replied_at
-      FROM ranked WHERE rn <= 50
-     ORDER BY received_at DESC, id DESC`);
+      FROM ranked WHERE rn <= 50 OR read_at IS NULL OR (phone = ANY($1::text[]) AND rn <= 1000)
+     ORDER BY received_at DESC, id DESC`, [expand]);
   const phones = [...new Set(inbound.rows.map((x) => x.phone))];
   if (!phones.length) return { inbound: [], replies: [], optedOut: [], unread: 0, counts: {} };
   const replies = await pool.query(
@@ -421,9 +422,9 @@ async function getInbox() {
        SELECT id, phone, text, status, error, created_at,
               ROW_NUMBER() OVER (PARTITION BY phone ORDER BY created_at DESC, id DESC) AS rn
          FROM outbound_replies WHERE phone = ANY($1::text[])
-     ) r WHERE rn <= 50
+     ) r WHERE rn <= 50 OR (phone = ANY($2::text[]) AND rn <= 1000)
      ORDER BY created_at DESC`,
-    [phones]
+    [phones, expand]
   );
   const countRows = await pool.query(
     `SELECT phone, COUNT(*) FILTER (WHERE read_at IS NULL)::int AS unread, COUNT(*)::int AS total

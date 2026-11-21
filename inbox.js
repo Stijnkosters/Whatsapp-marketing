@@ -115,7 +115,7 @@ function replyWindow(lastInboundAt, now = Date.now()) {
  * counts (optioneel): per nummer { unread, total } uit de database, zodat ook ongelezen berichten
  * die niet meer in het getoonde stuk van het gesprek staan meetellen.
  */
-function groupConversations(inbound, replies, optedOut = new Set(), { now = Date.now(), perConversation = 50, counts = null } = {}) {
+function groupConversations(inbound, replies, optedOut = new Set(), { now = Date.now(), counts = null } = {}) {
   const map = new Map();
   const get = (phone) => {
     if (!map.has(phone)) {
@@ -153,8 +153,9 @@ function groupConversations(inbound, replies, optedOut = new Set(), { now = Date
   }
   const out = [...map.values()].map((c) => {
     c.items.sort((a, b) => new Date(a.at) - new Date(b.at) || (a.dir === b.dir ? a.id - b.id : a.dir === "in" ? -1 : 1));
+    // Niet inkorten: de database levert al een begrensd stuk (en altijd alle ongelezen berichten),
+    // zodat antwoorden nooit klantberichten uit beeld kunnen duwen.
     const inCount = c.items.filter((x) => x.dir === "in").length;
-    c.items = c.items.slice(-perConversation);
     const n = counts && (counts instanceof Map ? counts.get(c.phone) : counts[c.phone]);
     if (n) c.unread = Math.max(c.unread, Number(n.unread) || 0);
     const total = n ? Number(n.total) || inCount : inCount;
@@ -163,7 +164,7 @@ function groupConversations(inbound, replies, optedOut = new Set(), { now = Date
     const w = replyWindow(c.lastInboundAt, now);
     return {
       ...c, lastAt: new Date(c.lastAt).toISOString(), canReply: w.open, replyUntil: w.until, seenUpTo,
-      olderHidden: Math.max(0, total - c.items.filter((x) => x.dir === "in").length),
+      olderHidden: Math.max(0, total - inCount),
     };
   });
   out.sort((a, b) => new Date(b.lastAt) - new Date(a.lastAt));
