@@ -392,3 +392,9 @@ WhatsApp Manager bij het nummer (nu: High).
 - Meta 24-uursvenster voor gewone berichten: https://developers.facebook.com/docs/whatsapp/cloud-api/guides/send-messages#customer-service-windows
 - Google app-wachtwoorden: https://support.google.com/accounts/answer/185833
 - Meta: winkelwagen-herinnering = marketing: https://developers.facebook.com/docs/whatsapp/updates-to-pricing/new-template-guidelines
+
+## Korte berichten v2 (22 nov 2026)
+- Bij opstarten dient de app `drivemax_winkelwagen_korting_v2` en `drivemax_winkelwagen_v2` in (kort, voettekst, knop naar www.drivemax.nl).
+- De app gebruikt v2 pas als Meta ze heeft goedgekeurd (status wordt 30 min onthouden); tot dan, of bij afkeuring, gaat v1 zoals voorheen.
+- Optioneel: `TEMPLATE_KORTING_V2`, `TEMPLATE_ZONDER_V2`, `SHOP_LINK_BASE` (standaard https://www.drivemax.nl). Nodig: `META_WABA_ID` (staat er al).
+- Klikken via go.drivemax.nl/r/ tellen alleen nog voor v1; v2-bezoeken herken je in Shopify aan utm_source=whatsapp.

@@ -54,6 +54,12 @@ function cfg() {
     metaVersion: e.META_API_VERSION || "v26.0",
     templateWith: e.TEMPLATE_KORTING || "drivemax_winkelwagen_korting",
     templateWithout: e.TEMPLATE_ZONDER || "drivemax_winkelwagen",
+    // Nieuwe, kortere berichten (22 nov). Alleen in gebruik zodra Meta ze heeft goedgekeurd.
+    templateWithV2: e.TEMPLATE_KORTING_V2 || "drivemax_winkelwagen_korting_v2",
+    templateWithoutV2: e.TEMPLATE_ZONDER_V2 || "drivemax_winkelwagen_v2",
+    metaWabaId: e.META_WABA_ID || "",
+    // Basis van de v2-knop: moet gelijk zijn aan de basis-URL in de v2-templates (setup-meta.js).
+    shopLinkBase: (e.SHOP_LINK_BASE || "https://www.drivemax.nl").replace(/\/+$/, ""),
     // Basis van de korte link, bv. https://go.drivemax.nl (zonder slash op het eind).
     publicUrl: (e.PUBLIC_URL || (e.RAILWAY_PUBLIC_DOMAIN ? `https://${e.RAILWAY_PUBLIC_DOMAIN}` : "")).replace(/\/+$/, ""),
   };
@@ -433,11 +439,51 @@ const OPT_OUT_PAYLOAD = "OPTOUT";
 // Meta: "This recipient has chosen to stop receiving marketing messages on WhatsApp from your business."
 const META_MARKETING_STOPPED = 131050;
 
-async function sendTemplate(phone, templateName, metaLang, bodyParams, { linkCode, optOutButton }) {
+// Langste voornaam die in de v2-tekst past zonder dat WhatsApp hem afkapt (±140 tekens).
+const V2_MAX_NAME = 12;
+
+// Is een template (in deze taal) goedgekeurd bij Meta? Kort onthouden, zodat niet elke run vraagt.
+// Zonder WABA-id of bij een fout: false (dan gaat de oude, goedgekeurde versie).
+const templateStatusCache = new Map();
+async function isTemplateApproved(name, lang) {
+  const c = cfg();
+  if (!c.metaWabaId || !c.metaToken || !name) return false;
+  const key = `${name}|${lang}`;
+  const hit = templateStatusCache.get(key);
+  if (hit && Date.now() < hit.until) return hit.ok;
+  let ok = false;
+  let ttl = 2 * 60000;
+  try {
+    const url = `https://graph.facebook.com/${c.metaVersion}/${encodeURIComponent(c.metaWabaId)}/message_templates?name=${encodeURIComponent(name)}&fields=name,status,language`;
+    const res = await fetch(url, { headers: { Authorization: `Bearer ${c.metaToken}` }, signal: AbortSignal.timeout(15000) });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok) {
+      ok = (json.data || []).some((t) => t.name === name && t.language === lang && t.status === "APPROVED");
+      ttl = ok ? 30 * 60000 : 10 * 60000;
+    }
+  } catch (e) {
+    console.error(`  ! templatestatus ${name} niet op te vragen: ${e.name}`);
+  }
+  templateStatusCache.set(key, { ok, until: Date.now() + ttl });
+  return ok;
+}
+
+// Het variabele stuk van de v2-knop: pad + query van de doel-URL op de winkel, met UTM-labels,
+// zodat Shopify-analytics de WhatsApp-bezoeken herkent. De basis (www.drivemax.nl/) staat vast in de template.
+function shopLinkSuffix(targetUrl, reminder) {
+  const u = new URL(targetUrl);
+  u.searchParams.set("utm_source", "whatsapp");
+  u.searchParams.set("utm_medium", "recovery");
+  u.searchParams.set("utm_campaign", `herinnering${reminder}`);
+  return (u.pathname + u.search).replace(/^\/+/, "");
+}
+
+async function sendTemplate(phone, templateName, metaLang, bodyParams, { buttonParam, optOutButton }) {
   const components = [
     { type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) },
-    // Knop 0 = linkknop "Naar mijn winkelwagen"; alleen het laatste stuk van de URL is variabel.
-    { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: linkCode }] },
+    // Knop 0 = linkknop; alleen het laatste stuk van de URL is variabel
+    // (v1: korte code achter go.drivemax.nl/r/, v2: pad op www.drivemax.nl).
+    { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: buttonParam }] },
   ];
   if (optOutButton) {
     // Knop 1 = afmeldknop "Geen berichten meer". Vaste payload, zodat de webhook niet op tekst hoeft te matchen.
@@ -919,8 +965,14 @@ async function doRun({ dryRun = false } = {}) {
         }
       }
 
-      const firstName = firstNameOf(c, s.nameFallback?.[langKey(metaLang)] || "there");
-      const template = discount ? c0.templateWith : c0.templateWithout;
+      const nameFallback = s.nameFallback?.[langKey(metaLang)] || "there";
+      let firstName = firstNameOf(c, nameFallback);
+      // Nieuwe korte versie (v2) zodra Meta die heeft goedgekeurd; anders de bestaande (v1).
+      const v2Name = discount ? c0.templateWithV2 : c0.templateWithoutV2;
+      const useV2 = await isTemplateApproved(v2Name, metaLang);
+      // v2 moet zonder "Read more" passen: een heel lange voornaam wordt de gewone begroeting.
+      if (useV2 && firstName.length > V2_MAX_NAME) firstName = nameFallback;
+      const template = useV2 ? v2Name : discount ? c0.templateWith : c0.templateWithout;
       const params = discount ? [firstName, discount.percentText] : [firstName];
       const targetUrl = discount ? discountUrl(c.abandonedCheckoutUrl, discount.code) : c.abandonedCheckoutUrl;
       const plan = {
@@ -951,7 +1003,10 @@ async function doRun({ dryRun = false } = {}) {
         continue;
       }
 
-      const res = await sendTemplate(phone, template, metaLang, params, { linkCode, optOutButton: now.optOutButton !== false });
+      const buttonParam = useV2 ? shopLinkSuffix(targetUrl, r.n) : linkCode;
+      const res = await sendTemplate(phone, template, metaLang, params, { buttonParam, optOutButton: now.optOutButton !== false });
+      // Foutmelding van Meta veilig maken: geen link met checkout-sleutel, geen geheimen of nummers.
+      const metaErr = () => scrubLog(`${res.error.code ?? "?"}: ${res.error.message}`.split(buttonParam).join("[link]").replace(/https?:\/\/\S+/g, "[link]").replace(/\S*(?:checkouts|redirect=|key=|discount\/|utm_)\S*/g, "[link]"), 300);
       if (res.ok) {
         await db.markSent(c.id, r.n, res.id);
         out.sent++;
@@ -961,14 +1016,14 @@ async function doRun({ dryRun = false } = {}) {
       } else if (res.unclear) {
         // Onduidelijk (bv. antwoord weggevallen): misschien is het bericht wél aangekomen. Telt dus
         // mee voor de afkoelperiode van het nummer en wordt nooit opnieuw geprobeerd.
-        await db.markUnknown(c.id, r.n, `${res.error.code ?? "?"}: ${res.error.message}`);
+        await db.markUnknown(c.id, r.n, metaErr());
         out.unknown++;
-        console.error(`  ? ${template} → ${maskPhone(phone)}: onduidelijk (${res.error.message}), telt als verstuurd`);
+        console.error(`  ? ${template} → ${maskPhone(phone)}: onduidelijk (${metaErr()}), telt als verstuurd`);
       } else {
         // Duidelijk afgewezen door Meta = niet afgeleverd. Niet opnieuw proberen (anders elke 5 minuten weer).
-        await db.markFailed(c.id, r.n, `${res.error.code ?? "?"}: ${res.error.message}`);
+        await db.markFailed(c.id, r.n, metaErr());
         out.failed++;
-        console.error(`  ✗ ${template} → ${maskPhone(phone)}: ${res.error.code ?? "?"} ${res.error.message}`);
+        console.error(`  ✗ ${template} → ${maskPhone(phone)}: ${metaErr()}`);
         if (Number(res.error.code) === META_MARKETING_STOPPED) await db.addOptOut(phone, maskPhone(phone), "whatsapp-instelling");
       }
       await sleep(300);
@@ -986,6 +1041,9 @@ const getLastRun = () => lastRun;
 
 module.exports = {
   runRecovery,
+  isTemplateApproved,
+  shopLinkSuffix,
+  _resetTemplateCache: () => templateStatusCache.clear(),
   getRecovered,
   getDiscountInfo,
   handleWebhook,

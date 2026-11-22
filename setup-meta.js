@@ -46,6 +46,59 @@ const TEMPLATES = [
       },
     ],
   },
+  // v2 (22 nov, tekst goedgekeurd door Stijn): kort genoeg voor WhatsApp zonder "Read more", voettekst,
+  // en de knop gaat direct naar www.drivemax.nl (het domein dat WhatsApp boven het bericht toont).
+  // De app gebruikt v2 pas als Meta hem heeft goedgekeurd; tot dan blijft v1 gaan.
+  {
+    name: "drivemax_winkelwagen_korting_v2",
+    language: "nl",
+    category: "MARKETING",
+    components: [
+      {
+        type: "BODY",
+        text: "Hoi {{1}}, Max van Drivemax hier! Je winkelwagen staat nog klaar en je krijgt nu {{2}}% korting 🎉 Rond je bestelling af via de knop 👇",
+        example: { body_text: [["Jan", "20"]] },
+      },
+      { type: "FOOTER", text: "Gratis verzending · 30 dagen bedenktijd" },
+      {
+        type: "BUTTONS",
+        buttons: [
+          {
+            type: "URL",
+            text: "Bestelling afronden",
+            url: "https://www.drivemax.nl/{{1}}",
+            example: ["https://www.drivemax.nl/discount/20?redirect=%2F94257873235%2Fcheckouts%2Fac%2Fabc%2Frecover%3Fkey%3Dxyz&utm_source=whatsapp&utm_medium=recovery"],
+          },
+          { type: "QUICK_REPLY", text: "Geen berichten meer" },
+        ],
+      },
+    ],
+  },
+  {
+    name: "drivemax_winkelwagen_v2",
+    language: "nl",
+    category: "MARKETING",
+    components: [
+      {
+        type: "BODY",
+        text: "Hoi {{1}}, Max van Drivemax hier! Je winkelwagen staat nog klaar. Rond je bestelling af via de knop, in een paar tikken 👇",
+        example: { body_text: [["Jan"]] },
+      },
+      { type: "FOOTER", text: "Gratis verzending · 30 dagen bedenktijd" },
+      {
+        type: "BUTTONS",
+        buttons: [
+          {
+            type: "URL",
+            text: "Bestelling afronden",
+            url: "https://www.drivemax.nl/{{1}}",
+            example: ["https://www.drivemax.nl/94257873235/checkouts/ac/abc/recover?key=xyz&utm_source=whatsapp&utm_medium=recovery"],
+          },
+          { type: "QUICK_REPLY", text: "Geen berichten meer" },
+        ],
+      },
+    ],
+  },
 ];
 
 // Alleen status en Meta-foutcodes loggen, nooit de ruwe antwoordtekst (kan geheimen bevatten).

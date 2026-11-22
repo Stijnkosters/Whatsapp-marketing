@@ -24,6 +24,10 @@ delete process.env.SHOPIFY_API_VERSION;
 delete process.env.META_API_VERSION;
 delete process.env.TEMPLATE_KORTING;
 delete process.env.TEMPLATE_ZONDER;
+delete process.env.TEMPLATE_KORTING_V2;
+delete process.env.TEMPLATE_ZONDER_V2;
+delete process.env.SHOP_LINK_BASE;
+delete process.env.META_WABA_ID;
 // Mail-seintje standaard uit in de tests (geen SMTP); tests die mail nodig hebben zetten nep-waarden.
 for (const k of ["SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASS", "SMTP_FROM", "NOTIFY_EMAIL"]) delete process.env[k];
 
@@ -182,6 +186,12 @@ global.fetch = async (url, init = {}) => {
     }
     if (query.includes("orders(")) return json({ data: { orders: { nodes: world.ordersFor(variables.q) } } });
     throw new Error("Onbekende Shopify-query in test");
+  }
+  if (url.startsWith("https://graph.facebook.com/v26.0/waba-test/message_templates?name=")) {
+    const name = decodeURIComponent(url.split("name=")[1].split("&")[0]);
+    if (world.templateLookupError) return json({ error: { code: 1, message: "x" } }, 500);
+    const st = (world.templateStatus || {})[name];
+    return json({ data: st ? [{ name, language: "nl", status: st }] : [] });
   }
   if (url === "https://graph.facebook.com/v26.0/1234567890/messages") {
     const body = JSON.parse(init.body);
@@ -1245,17 +1255,19 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
   test("setup-meta: alleen ontbrekende templates worden ingediend", async () => {
     const calls = [];
     const routes = {
-      "message_templates?name=drivemax_winkelwagen_korting": { json: { data: [{ name: "drivemax_winkelwagen_korting", language: "nl", status: "APPROVED" }] } },
+      "message_templates?name=drivemax_winkelwagen_korting_v2&": { json: { data: [] } },
+      "message_templates?name=drivemax_winkelwagen_v2&": { json: { data: [] } },
+      "message_templates?name=drivemax_winkelwagen_korting&": { json: { data: [{ name: "drivemax_winkelwagen_korting", language: "nl", status: "APPROVED" }] } },
       "message_templates?name=drivemax_winkelwagen&": { json: { data: [] } },
       "/message_templates": { method: "POST", json: { id: "9", status: "PENDING" } },
     };
     const r = await ensureTemplates({ META_TOKEN: "t", META_WABA_ID: "w" }, fakeFetch(routes, calls), quiet);
     assert.deepEqual(r.existing, ["drivemax_winkelwagen_korting"]);
-    assert.deepEqual(r.created, ["drivemax_winkelwagen"]);
+    assert.deepEqual(r.created, ["drivemax_winkelwagen", "drivemax_winkelwagen_korting_v2", "drivemax_winkelwagen_v2"]);
     const posts = calls.filter((c) => c.method === "POST");
-    assert.equal(posts.length, 1);
+    assert.equal(posts.length, 3);
     assert.equal(posts[0].body.name, "drivemax_winkelwagen");
-    assert.equal(TEMPLATES.length, 2);
+    assert.equal(TEMPLATES.length, 4);
   });
 }
 
@@ -1300,4 +1312,146 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       assert.ok(!calls.some((c) => c.url.includes("/register")));
     });
   }
+}
+
+
+// ---------- v2: korte tekst, knop naar www.drivemax.nl (22 nov) ----------
+{
+  const { TEMPLATES } = require("./setup-meta");
+  const v2 = TEMPLATES.filter((t) => t.name.endsWith("_v2"));
+
+  test("v2-templates: kort genoeg, voettekst, knopbasis = SHOP_LINK_BASE, afmeldknop als tweede", () => {
+    assert.equal(v2.length, 2);
+    for (const t of v2) {
+      const body = t.components.find((c) => c.type === "BODY").text;
+      // Met een voorbeeldnaam van 10 tekens blijft hij onder ±140 tekens (anders "Read more").
+      const filled = body.replace("{{1}}", "Alexandria").replace("{{2}}", "20");
+      assert.ok(filled.length <= 140, `${t.name} te lang: ${filled.length}`);
+      assert.equal(t.components.find((c) => c.type === "FOOTER").text, "Gratis verzending · 30 dagen bedenktijd");
+      const btns = t.components.find((c) => c.type === "BUTTONS").buttons;
+      assert.equal(btns[0].type, "URL");
+      assert.equal(btns[0].url, "https://www.drivemax.nl/{{1}}");
+      assert.ok(btns[0].example[0].startsWith("https://www.drivemax.nl/"));
+      assert.equal(btns[1].type, "QUICK_REPLY");
+      assert.equal(btns[1].text, "Geen berichten meer");
+    }
+  });
+
+  test("shopLinkSuffix: pad + query zonder voorloopslash, met UTM, redirect blijft intact", () => {
+    const target = R.discountUrl("https://drivemax.nl/88/checkouts/ac/tok1/recover?key=abc&locale=nl", "20");
+    const suf = R.shopLinkSuffix(target, 1);
+    assert.ok(suf.startsWith("discount/20?"));
+    const u = new URL("https://www.drivemax.nl/" + suf);
+    assert.equal(u.searchParams.get("redirect"), "/88/checkouts/ac/tok1/recover?key=abc&locale=nl");
+    assert.equal(u.searchParams.get("utm_source"), "whatsapp");
+    assert.equal(u.searchParams.get("utm_medium"), "recovery");
+    assert.equal(u.searchParams.get("utm_campaign"), "herinnering1");
+  });
+
+  const withWaba = async (fn) => {
+    process.env.META_WABA_ID = "waba-test";
+    R._resetTemplateCache();
+    try { await fn(); } finally { delete process.env.META_WABA_ID; R._resetTemplateCache(); }
+  };
+
+  test("v2 goedgekeurd → v2 met korting, knop = pad op www.drivemax.nl met code en UTM", async () => {
+    await withWaba(async () => {
+      resetWorld();
+      world.templateStatus = { drivemax_winkelwagen_korting_v2: "APPROVED", drivemax_winkelwagen_v2: "APPROVED" };
+      const c = checkout({ firstName: "jan" });
+      const r = await R.runRecovery();
+      assert.equal(r.sent, 1);
+      const s = world.sends[0];
+      assert.equal(s.template.name, "drivemax_winkelwagen_korting_v2");
+      assert.deepEqual(bodyParams(s), ["Jan", "20"]);
+      const u = new URL("https://www.drivemax.nl/" + urlButton(s).parameters[0].text);
+      assert.equal(u.pathname, "/discount/20");
+      assert.equal(u.searchParams.get("redirect"), "/88/checkouts/ac/tok" + c.id.split("/").pop() + "/recover?key=abc&locale=nl");
+      assert.equal(u.searchParams.get("utm_source"), "whatsapp");
+      const quick = s.template.components.find((x) => x.sub_type === "quick_reply");
+      assert.equal(quick.parameters[0].payload, R.OPT_OUT_PAYLOAD);
+    });
+  });
+
+  test("v2 goedgekeurd, korting niet bruikbaar → v2 zonder korting, knop naar eigen checkout", async () => {
+    await withWaba(async () => {
+      resetWorld();
+      world.templateStatus = { drivemax_winkelwagen_korting_v2: "APPROVED", drivemax_winkelwagen_v2: "APPROVED" };
+      world.discount = null;
+      const c = checkout({ firstName: "jan" });
+      await R.runRecovery();
+      const s = world.sends[0];
+      assert.equal(s.template.name, "drivemax_winkelwagen_v2");
+      assert.deepEqual(bodyParams(s), ["Jan"]);
+      const u = new URL("https://www.drivemax.nl/" + urlButton(s).parameters[0].text);
+      assert.equal(u.pathname, "/88/checkouts/ac/tok" + c.id.split("/").pop() + "/recover");
+      assert.ok(!u.pathname.includes("/discount/"));
+    });
+  });
+
+  for (const [label, setup] of [
+    ["nog in beoordeling (PENDING)", () => { world.templateStatus = { drivemax_winkelwagen_korting_v2: "PENDING" }; }],
+    ["afgewezen (REJECTED)", () => { world.templateStatus = { drivemax_winkelwagen_korting_v2: "REJECTED" }; }],
+    ["bestaat nog niet", () => { world.templateStatus = {}; }],
+    ["Meta geeft een fout bij opvragen", () => { world.templateLookupError = true; }],
+  ]) {
+    test(`v2 ${label} → oude v1 met korte link (go-link)`, async () => {
+      await withWaba(async () => {
+        const db = resetWorld();
+        setup();
+        const c = checkout({ firstName: "jan" });
+        await R.runRecovery();
+        const s = world.sends[0];
+        assert.equal(s.template.name, "drivemax_winkelwagen_korting");
+        const link = db.st.links.find((l) => l.checkoutId === c.id);
+        assert.equal(urlButton(s).parameters[0].text, link.code);
+      });
+    });
+  }
+
+  test("v2: heel lange voornaam → gewone begroeting (past zonder Read more)", async () => {
+    await withWaba(async () => {
+      resetWorld();
+      world.templateStatus = { drivemax_winkelwagen_korting_v2: "APPROVED" };
+      checkout({ firstName: "Wilhelminatoren" });
+      await R.runRecovery();
+      assert.deepEqual(bodyParams(world.sends[0]), ["daar", "20"]);
+    });
+  });
+
+  test("v2: Meta-fout wordt zonder link/sleutel opgeslagen", async () => {
+    await withWaba(async () => {
+      const db = resetWorld();
+      world.templateStatus = { drivemax_winkelwagen_korting_v2: "APPROVED" };
+      const c = checkout({ firstName: "jan" });
+      world.metaError = { code: 132000, message: "Param mismatch for https://www.drivemax.nl/discount/20?redirect=/88/checkouts/ac/tok" + c.id.split("/").pop() + "/recover?key=abc" };
+      await R.runRecovery();
+      const row = db.st.rows.find((x) => x.checkoutId === c.id);
+      assert.ok(row.error.includes("132000"));
+      assert.ok(!row.error.includes("key=abc"));
+      assert.ok(row.error.includes("[link]"));
+    });
+  });
+
+  test("v2: afgekapte foutmelding (zonder https) lekt geen checkout-sleutel", async () => {
+    await withWaba(async () => {
+      const db = resetWorld();
+      world.templateStatus = { drivemax_winkelwagen_korting_v2: "APPROVED" };
+      const c = checkout({ firstName: "jan" });
+      world.metaError = { code: 132000, message: "Invalid parameter discount/20?redirect=%2F88%2Fcheckouts%2Fac%2Ftok" + c.id.split("/").pop() + "%2Frecover%3Fkey%3Dab" };
+      await R.runRecovery();
+      const row = db.st.rows.find((x) => x.checkoutId === c.id);
+      assert.ok(!row.error.includes("tok" + c.id.split("/").pop()));
+      assert.ok(row.error.includes("[link]"));
+    });
+  });
+
+  test("zonder META_WABA_ID wordt de templatestatus niet opgevraagd (v1)", async () => {
+    resetWorld();
+    R._resetTemplateCache();
+    checkout({ firstName: "jan" });
+    await R.runRecovery();
+    assert.equal(world.sends[0].template.name, "drivemax_winkelwagen_korting");
+    assert.ok(!world.calls.some((u) => u.includes("message_templates")));
+  });
 }
