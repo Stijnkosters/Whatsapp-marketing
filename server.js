@@ -4,7 +4,8 @@
  * - Korte doorstuurlink op /r/:code (publiek, dit is de link achter de knop in het bericht)
  * - Meta-webhook op /webhook (publiek, alleen met handtekening van Meta: afmeldingen, mislukte
  *   berichten, en berichten van klanten → opslaan + mail-seintje)
- * - API: /api/overview, /api/settings, /api/run, /api/messages (Berichten: lezen, gelezen, antwoorden)
+ * - API: /api/overview, /api/settings, /api/run, /api/messages (Berichten: lezen, gelezen, antwoorden),
+ *   /api/test (knop "Stuur test": een herinnering naar een testnummer, hooguit 10 per uur)
  * - Cron: elke 5 min een run (bericht gaat dus 15–20 min na verlaten de deur uit)
  */
 const express = require("express");
@@ -15,7 +16,9 @@ const db = require("./db");
 const { sanitizeSettings, allowedCountries } = require("./settings");
 const {
   runRecovery, getRecovered, getDiscountInfo, webhookStatus, missingConfig, getLastRun, normalizePhone, replyToCustomer,
+  sendTestReminder, testOptions,
 } = require("./recovery");
+const { sameOriginRequest } = require("./guard");
 const { groupConversations, scrubLog } = require("./inbox");
 const { mailStatus, sendTestMail } = require("./notify");
 
@@ -256,6 +259,33 @@ app.post("/api/messages/reply", async (req, res) => {
 app.post("/api/notify/test", async (req, res) => {
   const r = await sendTestMail();
   res.status(r.sent ? 200 : 400).json(r);
+});
+
+// ---------- "Stuur test" (een herinnering naar een testnummer) ----------
+
+// Keuzes voor het testblok: testnummers, templates met Meta-status, korting, producten met foto, limiet.
+app.get("/api/test/options", async (req, res) => {
+  try {
+    res.json(await testOptions());
+  } catch (e) {
+    console.error("Testopties laden mislukt:", scrubLog(e.message));
+    res.status(500).json({ error: "Testopties laden mislukt" });
+  }
+});
+
+// Versturen: alleen met login, alleen als JSON (zie hierboven) en alleen vanaf het dashboard zelf.
+app.post("/api/test/send", async (req, res) => {
+  if (!sameOriginRequest(req)) return res.status(403).json({ error: "Alleen vanaf het dashboard zelf" });
+  try {
+    const b = req.body || {};
+    const r = await sendTestReminder({
+      phone: b.phone, template: b.template, productId: b.productId, withDiscount: b.withDiscount, sentBy: req.adminUser,
+    });
+    res.status(r.status).json(r);
+  } catch (e) {
+    console.error("Test versturen mislukt:", scrubLog(e.message));
+    res.status(500).json({ unclear: true, error: "Er ging iets mis; misschien is de test wél verstuurd. Kijk eerst op je telefoon." });
+  }
 });
 
 // ?dry=1 → proefrun: laat zien wat er verstuurd zou worden, verstuurt niets.

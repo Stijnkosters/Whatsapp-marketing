@@ -49,7 +49,7 @@ const photoRetryRow = (r, id, n, tpls) => r.checkoutId === id && r.reminder === 
   && tpls.includes(r.template) && ["131052", "131053"].includes(String(r.error || "").split(":")[0]);
 
 function memDb(settings) {
-  const st = { settings: mergeSettings(settings), rows: [], links: [], optOuts: new Map(), settingsReads: 0, locked: false, inbound: [], replies: [] };
+  const st = { settings: mergeSettings(settings), rows: [], links: [], optOuts: new Map(), settingsReads: 0, locked: false, inbound: [], replies: [], tests: [] };
   return {
     st,
     async getSettings() { st.settingsReads++; return mergeSettings(st.onSettingsRead ? st.onSettingsRead(st.settingsReads, st.settings) : st.settings); },
@@ -73,6 +73,23 @@ function memDb(settings) {
     async markFailedByWaId(wa, error) {
       const r = st.rows.find((x) => x.wa === wa); if (r) Object.assign(r, { status: "failed", error });
       const a = st.replies.find((x) => x.wa_message_id === wa); if (a) Object.assign(a, { status: "failed", error });
+      const t = st.tests.find((x) => x.waMessageId === wa); if (t) Object.assign(t, { status: "failed", error });
+    },
+    // Testberichten ("Stuur test"): eigen lijst, zoals de eigen tabel test_messages in db.js (limiet per uur).
+    async testUsage() {
+      const recent = st.tests.filter((t) => t.at > Date.now() - 3600000);
+      return { used: recent.length, resetAt: recent.length ? new Date(Math.min(...recent.map((t) => t.at)) + 3600000).toISOString() : null };
+    },
+    async claimTestSend(m, limit) {
+      const usage = await this.testUsage();
+      if (usage.used >= limit) return { limited: true, ...usage };
+      const t = { id: st.tests.length + 1, ...m, linkCode: "tst" + String(st.tests.length + 1).padStart(6, "0"), status: "pending", at: Date.now() };
+      st.tests.push(t);
+      return { id: t.id, linkCode: t.linkCode, used: usage.used + 1 };
+    },
+    async finishTestSend(id, { status, waMessageId = null, error = null, template = null }) {
+      const t = st.tests.find((x) => x.id === id);
+      Object.assign(t, { status, waMessageId, error }, template ? { template } : {});
     },
     // v3-terugval: zelfde regels als db.js (updateClaimTemplate, canRetryWithoutPhoto, reclaimWithoutPhoto).
     async updateClaimTemplate(id, n, template) { const r = st.rows.find((x) => x.checkoutId === id && x.reminder === n && x.status === "pending"); if (r) r.template = template; },
@@ -203,6 +220,11 @@ global.fetch = async (url, init = {}) => {
       return json({ data: { codeDiscountNodeByCode: world.discount } });
     }
     if (query.includes("orders(")) return json({ data: { orders: { nodes: world.ordersFor(variables.q) } } });
+    // "Stuur test": lijst met actieve producten en één product (vers vóór het versturen).
+    if (query.includes("products(")) {
+      return json({ data: { products: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: (world.products || []).filter((p) => p.status === "ACTIVE") } } });
+    }
+    if (query.includes("product(id:")) return json({ data: { product: (world.products || []).find((p) => p.id === variables.id) || null } });
     if (query.includes("node(id:")) {
       // Productfoto (v3): regels van één checkout. Met productgegevens alleen als read_products er is.
       const withProduct = query.includes("product {");
@@ -2094,6 +2116,376 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
   });
 
   test("v3: alleen nagebootste adressen (Shopify, Meta-berichten en templatestatus), geen andere call", () => {
+    for (const u of world.calls) {
+      assert.ok(
+        ["https://test-shop.myshopify.com/admin/oauth/access_token", "https://test-shop.myshopify.com/admin/api/2026-10/graphql.json", "https://graph.facebook.com/v26.0/1234567890/messages"].includes(u)
+          || u.startsWith("https://graph.facebook.com/v26.0/waba-test/message_templates?name="),
+        u
+      );
+    }
+  });
+}
+
+// ---------- "Stuur test": een herinnering naar een testnummer vanuit het dashboard (1 dec) ----------
+{
+  const TEST_PHONE = "31612345678";
+  const PLUGWAVE = "PlugWave 2.0 – Draadloze Apple CarPlay & Android Auto USB Adapter voor Auto";
+  const PW = "gid://shopify/Product/2";
+  const product = (n, title, o = {}) => {
+    const slug = title.split(/\s/)[0].toLowerCase().replace(/[^a-z0-9]/g, "");
+    return {
+      id: `gid://shopify/Product/${n}`, title, handle: o.handle || slug, status: o.status || "ACTIVE", tags: o.tags || [],
+      korteNaam: o.kort ? { value: o.kort } : null, dmxTitel: null,
+      featuredMedia: o.noImage ? null : { image: { url: cdn(`${slug}-hoofdfoto.jpg`) } },
+      priceRangeV2: { minVariantPrice: { amount: String(o.price ?? "39.95") } },
+    };
+  };
+  const PRODUCTS = () => [
+    product(1, "DiagMax – OBD2 scanner voor auto diagnose", { kort: "DiagMax" }),
+    product(2, PLUGWAVE, { kort: "PlugWave", handle: "plugwave-2-0" }),
+    product(3, "Gratis Telefoonhouder", { price: "0", tags: ["dm-cadeau"] }),
+    product(4, "Navion One - Draadloze CarPlay", { noImage: true }),
+    product(5, "Verzekerde verzending", { price: "2.95" }),
+    product(6, "Fixly Precisie Schroevendraaierset", { status: "DRAFT" }),
+  ];
+  const ALL = {
+    drivemax_winkelwagen_korting_v5: "APPROVED", drivemax_winkelwagen_v5: "APPROVED",
+    drivemax_winkelwagen_korting_v3: "APPROVED", drivemax_winkelwagen_v3: "APPROVED",
+    drivemax_winkelwagen_korting_v2: "APPROVED", drivemax_winkelwagen_v2: "APPROVED",
+    drivemax_winkelwagen_korting: "APPROVED", drivemax_winkelwagen: "APPROVED",
+  };
+  const V5_PENDING = { ...ALL, drivemax_winkelwagen_korting_v5: "PENDING", drivemax_winkelwagen_v5: "PENDING" };
+  const withWaba = async (fn) => {
+    process.env.META_WABA_ID = "waba-test";
+    R._resetTemplateCache();
+    try { await fn(); } finally { delete process.env.META_WABA_ID; R._resetTemplateCache(); }
+  };
+  // Standaard zoals nu: versturen uit, testmodus aan, Stijns nummer als testnummer.
+  function setup(status, settings = {}) {
+    const db = resetWorld({ enabled: false, testMode: true, testPhones: [TEST_PHONE], ...settings });
+    world.templateStatus = status;
+    world.products = PRODUCTS();
+    return db;
+  }
+  const send = (o = {}) => R.sendTestReminder({ phone: TEST_PHONE, template: "auto", productId: PW, withDiscount: true, sentBy: "stijn", ...o });
+  const metaSends = () => world.calls.filter((u) => u.endsWith("/messages")).length;
+  const header = (s) => s.template.components.find((c) => c.type === "header");
+  const button = (s) => new URL("https://www.drivemax.nl/" + urlButton(s).parameters[0].text);
+
+  test("test (keuze): automatisch = wat een klant nu krijgt (v5), met precies dezelfde foto, tekst en knoppen als een echte herinnering", async () => {
+    await withWaba(async () => {
+      // Echte herinnering: klant "stijn" met PlugWave in de winkelwagen.
+      setup(ALL, { enabled: true, testMode: false });
+      checkout({ firstName: "stijn", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
+      await R.runRecovery();
+      const real = world.sends[0];
+      assert.equal(real.template.name, "drivemax_winkelwagen_korting_v5");
+
+      const db = setup(ALL);
+      const r = await send();
+      assert.equal(r.status, 200);
+      assert.equal(r.ok, true);
+      assert.equal(r.version, "v5");
+      assert.equal(r.template, "drivemax_winkelwagen_korting_v5");
+      assert.match(r.id, /^wamid\./);
+      const t = world.sends[0];
+      assert.equal(t.to, TEST_PHONE);
+      // Alles gelijk (template, foto, voornaam, korte naam, korting, afmeldknop) behalve de linkknop.
+      const strip = (s) => ({ ...s, to: null, template: { ...s.template, components: s.template.components.filter((c) => c.sub_type !== "url") } });
+      assert.deepEqual(strip(t), strip(real));
+      assert.deepEqual(bodyParams(t), ["Stijn", "PlugWave", "20"]);
+      assert.equal(header(t).parameters[0].image.link, cdn("plugwave-hoofdfoto.jpg") + "&width=800&format=pjpg");
+      // Linkknop: geen checkout, wel de productpagina met de code erop en utm_medium=test.
+      assert.equal(urlButton(t).index, urlButton(real).index);
+      const u = button(t);
+      assert.equal(u.pathname, "/discount/20");
+      assert.equal(u.searchParams.get("redirect"), "/products/plugwave-2-0");
+      assert.equal(u.searchParams.get("utm_source"), "whatsapp");
+      assert.equal(u.searchParams.get("utm_medium"), "test");
+      assert.equal(db.st.tests.length, 1);
+      assert.equal(db.st.tests[0].status, "sent");
+      assert.equal(db.st.tests[0].waMessageId, r.id);
+      assert.equal(db.st.tests[0].phoneMasked, "3161•••678");
+    });
+  });
+
+  test("test (niet goedgekeurd): v5 in beoordeling → automatisch stuurt v3; v5 of een afgekeurde template zelf kiezen wordt netjes geweigerd", async () => {
+    await withWaba(async () => {
+      const db = setup({ ...V5_PENDING, drivemax_winkelwagen_v2: "REJECTED" });
+      const r1 = await send({ template: "v5" });
+      assert.equal(r1.status, 409);
+      assert.equal(r1.notApproved, true);
+      assert.equal(r1.templateStatus, "PENDING");
+      assert.equal(r1.error, "v5 (drivemax_winkelwagen_korting_v5) is in beoordeling bij Meta. Versturen kan pas als Meta hem goedkeurt.");
+      const r2 = await send({ template: "v2", withDiscount: false });
+      assert.equal(r2.status, 409);
+      assert.match(r2.error, /afgekeurd bij Meta/);
+      // Niets naar Meta en niets vastgelegd: telt ook niet mee voor de limiet.
+      assert.equal(metaSends(), 0);
+      assert.equal(db.st.tests.length, 0);
+      const r3 = await send();
+      assert.equal(r3.ok, true);
+      assert.equal(r3.version, "v3");
+      assert.equal(world.sends[0].template.name, "drivemax_winkelwagen_korting_v3");
+    });
+  });
+
+  test("test (niet goedgekeurd): automatisch valt terug op v1 en die is ook niet goedgekeurd → niets verstuurd", async () => {
+    await withWaba(async () => {
+      const db = setup({ drivemax_winkelwagen_korting: "PENDING" });
+      const r = await send();
+      assert.equal(r.status, 409);
+      assert.equal(r.notApproved, true);
+      assert.match(r.error, /^v1 \(drivemax_winkelwagen_korting\) is in beoordeling/);
+      assert.equal(metaSends(), 0);
+      assert.equal(db.st.tests.length, 0);
+    });
+  });
+
+  test("test (keuze): v3, v2 en v1 zelf kiezen; v2/v1 zonder foto; v1-knop is een eigen testlink naar de productpagina", async () => {
+    await withWaba(async () => {
+      const db = setup(ALL);
+      assert.equal((await send({ template: "v3", withDiscount: false })).version, "v3");
+      let s = world.sends.at(-1);
+      assert.equal(s.template.name, "drivemax_winkelwagen_v3");
+      assert.deepEqual(bodyParams(s), ["Stijn", "PlugWave"]);
+      assert.ok(header(s));
+      assert.equal(button(s).pathname, "/products/plugwave-2-0");
+
+      assert.equal((await send({ template: "v2" })).version, "v2");
+      s = world.sends.at(-1);
+      assert.equal(s.template.name, "drivemax_winkelwagen_korting_v2");
+      assert.deepEqual(bodyParams(s), ["Stijn", "20"]);
+      assert.ok(!header(s));
+
+      assert.equal((await send({ template: "v1", withDiscount: false })).version, "v1");
+      s = world.sends.at(-1);
+      assert.equal(s.template.name, "drivemax_winkelwagen");
+      assert.deepEqual(bodyParams(s), ["Stijn"]);
+      assert.ok(!header(s));
+      const row = db.st.tests.at(-1);
+      assert.equal(urlButton(s).parameters[0].text, row.linkCode);
+      const u = new URL(row.linkUrl);
+      assert.equal(u.origin + u.pathname, "https://www.drivemax.nl/products/plugwave-2-0");
+      assert.equal(u.searchParams.get("utm_medium"), "test");
+      // Afmeldknop zit er net als bij een klant bij.
+      assert.deepEqual(s.template.components.at(-1), { type: "button", sub_type: "quick_reply", index: "1", parameters: [{ type: "payload", payload: R.OPT_OUT_PAYLOAD }] });
+      assert.equal(db.st.links.length, 0); // geen echte doorstuurlink
+      assert.equal(db.st.tests.length, 3);
+    });
+  });
+
+  test("test (keuze): automatisch en Meta weigert de foto meteen (131053) → zelfde bericht zonder foto, net als bij een klant; zelf gekozen = geen terugval", async () => {
+    await withWaba(async () => {
+      const db = setup(ALL);
+      world.metaErrorFor = { drivemax_winkelwagen_korting_v5: { code: 131053, message: "Media upload error" } };
+      const r = await send();
+      assert.equal(r.ok, true);
+      assert.equal(r.version, "v2");
+      assert.match(r.note, /drivemax_winkelwagen_korting_v5 werd geweigerd \(131053: foto\/media niet te laden\); daarom zonder foto/);
+      assert.deepEqual(world.attempts, ["drivemax_winkelwagen_korting_v5", "drivemax_winkelwagen_korting_v2"]);
+      assert.equal(db.st.tests.length, 1); // één klik = één test voor de limiet
+      assert.equal(db.st.tests[0].template, "drivemax_winkelwagen_korting_v2");
+
+      world.attempts = [];
+      const r2 = await send({ template: "v5" });
+      assert.equal(r2.status, 502);
+      assert.equal(r2.error, "Meta weigerde het bericht: 131053: foto/media niet te laden");
+      assert.deepEqual(world.attempts, ["drivemax_winkelwagen_korting_v5"]);
+      assert.equal(db.st.tests.at(-1).status, "failed");
+    });
+  });
+
+  test("test (geen willekeurig nummer): alleen naar een nummer uit Testnummers; anders geweigerd zonder call naar Meta", async () => {
+    await withWaba(async () => {
+      let db = setup(ALL);
+      for (const phone of ["31687654321", "0687654321", "32470123456", "", undefined, null, { x: 1 }]) {
+        const r = await send({ phone });
+        assert.equal(r.status, 403, String(phone));
+        assert.match(r.error, /alleen naar een nummer dat bij Testnummers staat/);
+      }
+      // Geen testnummers ingesteld: ook niet naar "het eigen nummer" of iets anders.
+      db = setup(ALL, { testPhones: [] });
+      const r = await send();
+      assert.equal(r.status, 400);
+      assert.match(r.error, /nog geen testnummer/);
+      assert.equal(metaSends(), 0);
+      assert.equal(db.st.tests.length, 0);
+      // Een tweede testnummer mag wel (staat in de instellingen).
+      setup(ALL, { testPhones: [TEST_PHONE, "32470123456"] });
+      assert.equal((await send({ phone: "32470123456" })).status, 200);
+      assert.equal(world.sends[0].to, "32470123456");
+    });
+  });
+
+  test("test (limiet): hooguit 10 per uur; de 11e wordt geweigerd zonder call naar Meta; mislukte pogingen tellen mee", async () => {
+    await withWaba(async () => {
+      const db = setup(ALL);
+      world.metaErrorFor = { drivemax_winkelwagen_korting_v2: { code: 132000, message: "Number of parameters does not match" } };
+      for (let i = 0; i < 9; i++) assert.equal((await send()).status, 200, `test ${i + 1}`);
+      assert.equal((await send({ template: "v2" })).status, 502); // geweigerd door Meta, telt wel
+      const before = metaSends();
+      const r = await send();
+      assert.equal(r.status, 429);
+      assert.equal(r.limited, true);
+      assert.match(r.error, /^Limiet bereikt: hooguit 10 tests per uur\. Weer mogelijk vanaf \d\d:\d\d\.$/);
+      assert.equal(metaSends(), before);
+      assert.equal(db.st.tests.length, 10);
+      assert.equal(R.TEST_LIMIT_PER_HOUR, 10);
+      const o = await R.testOptions();
+      assert.deepEqual([o.limit.used, o.limit.max], [10, 10]);
+      // Na een uur is er weer ruimte.
+      for (const t of db.st.tests) t.at -= 3600001;
+      assert.equal((await send()).status, 200);
+    });
+  });
+
+  test("test (geen statistiek): eigen lijst, geen afkoelperiode voor echte herinneringen, 131050 zet niemand op de afmeldlijst", async () => {
+    await withWaba(async () => {
+      const db = setup(ALL, { enabled: true, testMode: true, phoneCooldownHours: 24 });
+      const r = await send();
+      assert.equal(r.ok, true);
+      assert.equal(db.st.rows.length, 0); // niets in sent_messages → niet in de cijfers
+      assert.equal(db.st.links.length, 0);
+      // Een echte herinnering (testmodus) naar hetzelfde nummer gaat gewoon: de test telt niet voor de afkoelperiode.
+      checkout({ phone: "06 12345678", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
+      const run = await R.runRecovery();
+      assert.equal(run.sent, 1);
+      assert.equal(run.skipped.cooldown, 0);
+      assert.equal(db.st.rows.length, 1);
+      // Meta: "wil geen marketing" (131050) bij een test → gewone taal, maar geen afmelding.
+      world.metaError = { code: 131050, message: "This recipient has chosen to stop receiving marketing messages" };
+      const r2 = await send();
+      assert.equal(r2.status, 502);
+      assert.equal(r2.error, "Meta weigerde het bericht: 131050: dit nummer heeft marketing van Drivemax uitgezet in WhatsApp");
+      assert.equal(db.st.optOuts.size, 0);
+      assert.equal(db.st.tests.at(-1).status, "failed");
+      // Webhook: een test die later mislukt, krijgt alleen bij de test die status; de echte regel blijft.
+      world.metaError = null;
+      const r3 = await send();
+      await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: r3.id, status: "failed", recipient_id: TEST_PHONE, errors: [{ code: 131053 }] }] } }] }] });
+      assert.equal(db.st.tests.at(-1).status, "failed");
+      assert.equal(db.st.tests.at(-1).error, "131053: foto/media niet te laden");
+      assert.equal(db.st.rows[0].status, "sent");
+      assert.equal(db.st.rows.length, 1);
+      assert.equal(db.st.optOuts.size, 0);
+    });
+  });
+
+  test("test: korting werkt niet → 'met korting' geweigerd met de reden; 'zonder korting' gaat naar de gewone productpagina", async () => {
+    await withWaba(async () => {
+      setup(ALL);
+      world.discount = discountNode({ status: "EXPIRED" });
+      const o = await R.testOptions();
+      assert.equal(o.discount.ok, false);
+      assert.match(o.discount.reason, /EXPIRED/);
+      const r = await send();
+      assert.equal(r.status, 409);
+      assert.equal(r.discountProblem, true);
+      assert.match(r.error, /Kortingscode 20 werkt nu niet \(Status in Shopify: EXPIRED\)/);
+      assert.equal(metaSends(), 0);
+      const r2 = await send({ withDiscount: false });
+      assert.equal(r2.ok, true);
+      const s = world.sends[0];
+      assert.equal(s.template.name, "drivemax_winkelwagen_v5");
+      assert.deepEqual(bodyParams(s), ["Stijn", "PlugWave"]);
+      assert.equal(button(s).pathname, "/products/plugwave-2-0");
+      assert.equal(button(s).searchParams.get("utm_medium"), "test");
+      // Geen code ingesteld: met korting kan niet.
+      setup(ALL, { discount: { code: "" } });
+      assert.equal((await send()).status, 409);
+    });
+  });
+
+  test("test: opties voor het dashboard: status per template in gewone taal, alleen actieve producten met foto, PlugWave standaard", async () => {
+    await withWaba(async () => {
+      setup({ ...V5_PENDING, drivemax_winkelwagen_v2: "REJECTED", drivemax_winkelwagen: undefined, drivemax_winkelwagen_v3: "PAUSED" });
+      const o = await R.testOptions();
+      assert.deepEqual(o.phones, [{ phone: TEST_PHONE, masked: "3161•••678" }]);
+      assert.deepEqual(["v5", "v3", "v2", "v1"].map((k) => o.templates.with[k].label), ["in beoordeling", "goedgekeurd", "goedgekeurd", "goedgekeurd"]);
+      assert.deepEqual(["v5", "v3", "v2", "v1"].map((k) => o.templates.without[k].label), ["in beoordeling", "gepauzeerd", "afgekeurd", "nog niet ingediend"]);
+      assert.equal(o.templates.with.auto, "v3");
+      assert.equal(o.templates.without.auto, "v1");
+      assert.equal(o.templates.with.v5.name, "drivemax_winkelwagen_korting_v5");
+      assert.deepEqual(o.products.map((p) => p.name), ["DiagMax", "PlugWave"]); // geen cadeau, verzending, zonder foto of concept
+      assert.equal(o.defaultProductId, PW);
+      assert.ok(o.products.every((p) => p.thumb.startsWith("https://cdn.shopify.com/") && p.thumb.includes("width=120")));
+      assert.deepEqual(o.discount, { code: "20", ok: true, percentText: "20", reason: null });
+      assert.deepEqual(o.limit, { max: 10, used: 0, resetAt: null });
+      assert.deepEqual(o.missing, []);
+    });
+  });
+
+  test("test: ongeldige keuze, inactief product, product zonder foto of dubbelklik → netjes geweigerd, niets verstuurd", async () => {
+    await withWaba(async () => {
+      const db = setup(ALL);
+      assert.equal((await send({ template: "v4" })).status, 400); // v4 wordt nooit gebruikt
+      assert.equal((await send({ template: "v6" })).status, 400);
+      assert.equal((await send({ template: undefined })).status, 400);
+      assert.equal((await send({ withDiscount: "ja" })).status, 400);
+      assert.equal((await send({ productId: "../../admin" })).status, 400);
+      assert.equal((await send({ productId: "gid://shopify/Product/6" })).status, 400); // concept
+      assert.equal((await send({ productId: "gid://shopify/Product/4" })).status, 400); // geen foto
+      assert.equal((await send({ productId: "gid://shopify/Product/3" })).status, 400); // gratis cadeau
+      assert.equal((await send({ productId: "gid://shopify/Product/999" })).status, 400); // bestaat niet
+      assert.equal(metaSends(), 0);
+      const [a, b] = await Promise.all([send(), send()]);
+      assert.deepEqual([a.status, b.status], [200, 409]);
+      assert.match(b.error, /al een test/);
+      assert.equal(metaSends(), 1);
+      assert.equal(db.st.tests.length, 1);
+    });
+  });
+
+  test("test: geen token, telefoonnummer of geheim in de log of in het antwoord", async () => {
+    await withWaba(async () => {
+      setup(ALL);
+      const logs = [];
+      const orig = [console.log, console.error];
+      console.log = (...a) => logs.push(a.join(" "));
+      console.error = (...a) => logs.push(a.join(" "));
+      const out = [];
+      try {
+        world.metaError = { code: 999999, message: "Invalid parameter for +31 6 12345678 with token test-meta-token see https://www.drivemax.nl/discount/20?redirect=x" };
+        out.push(await send());
+        out.push(await send({ template: "v1", withDiscount: false }));
+        world.metaError = null;
+        world.metaErrorFor = { drivemax_winkelwagen_korting_v5: { code: 131053, message: "Media 31612345678 test-meta-token" } };
+        out.push(await send());
+        world.metaUnclear = "netwerk";
+        out.push(await send());
+      } finally {
+        [console.log, console.error] = orig;
+      }
+      assert.equal(out[0].status, 502);
+      assert.match(out[0].error, /^Meta weigerde het bericht: 999999: Invalid parameter for \[nummer\] with token \[geheim\] see \[link\]$/);
+      assert.equal(out[3].unclear, true);
+      const all = logs.join("\n") + JSON.stringify(out);
+      for (const bad of ["31612345678", "612345678", "12345678", "test-meta-token", "test-client-secret", "test-app-secret", "nep-token"]) {
+        assert.ok(!all.includes(bad), `${bad} staat in log/antwoord`);
+      }
+      assert.ok(logs.some((l) => l.includes("TEST drivemax_winkelwagen_korting_v2 verstuurd naar een testnummer")));
+    });
+  });
+
+  test("test: alleen vanaf het dashboard zelf (Sec-Fetch-Site of Origin = zelfde site), anders geweigerd", () => {
+    const { isSameOrigin } = require("./guard");
+    const host = "go.drivemax.nl";
+    assert.equal(isSameOrigin({ secFetchSite: "same-origin", origin: "https://go.drivemax.nl", host }), true);
+    assert.equal(isSameOrigin({ secFetchSite: "cross-site", origin: "https://go.drivemax.nl", host }), false);
+    assert.equal(isSameOrigin({ secFetchSite: "same-site", origin: "https://www.drivemax.nl", host }), false);
+    assert.equal(isSameOrigin({ secFetchSite: "none", host }), false);
+    // Zonder Sec-Fetch-Site (oudere browser): Origin moet dezelfde host zijn.
+    assert.equal(isSameOrigin({ origin: "https://go.drivemax.nl", host }), true);
+    assert.equal(isSameOrigin({ origin: "https://example.test", host, forwardedHost: "go.drivemax.nl" }), false);
+    assert.equal(isSameOrigin({ origin: "https://x.up.railway.app", host: "internal:8080", forwardedHost: "x.up.railway.app" }), true);
+    assert.equal(isSameOrigin({ origin: "https://go.drivemax.nl.evil.test", host }), false);
+    assert.equal(isSameOrigin({ origin: "null", host }), false);
+    assert.equal(isSameOrigin({ origin: "file:///x", host }), false);
+    assert.equal(isSameOrigin({ host }), false); // geen Origin en geen Sec-Fetch-Site: weigeren
+  });
+
+  test("test: alleen nagebootste adressen (Shopify, Meta-berichten en templatestatus), geen andere call", () => {
     for (const u of world.calls) {
       assert.ok(
         ["https://test-shop.myshopify.com/admin/oauth/access_token", "https://test-shop.myshopify.com/admin/api/2026-10/graphql.json", "https://graph.facebook.com/v26.0/1234567890/messages"].includes(u)

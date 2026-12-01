@@ -33,6 +33,8 @@ function _setTestHooks(h = {}) {
   shopifyTokenCache = { token: null, exp: 0 };
   discountCache.clear();
   productNoteAt = 0;
+  testProductsCache = { at: 0, list: null };
+  testBusy = false;
 }
 
 // ---------- Configuratie (uit env, op het moment van gebruik gelezen) ----------
@@ -593,38 +595,47 @@ const META_MARKETING_STOPPED = 131050;
 // Langste voornaam die in de v2-tekst past zonder dat WhatsApp hem afkapt (±140 tekens).
 const V2_MAX_NAME = 12;
 
-// Is een template (in deze taal) goedgekeurd bij Meta? Kort onthouden, zodat niet elke run vraagt.
-// Zonder WABA-id of bij een fout: false (dan gaat de oude, goedgekeurde versie).
+// Status van een template (in deze taal) bij Meta: APPROVED, PENDING, REJECTED, PAUSED, ... of
+// NOT_FOUND (niet ingediend), UNKNOWN (geen WABA-id/token, of Meta gaf geen antwoord) en UNUSABLE
+// (Meta weigerde hem net bij het versturen). Kort onthouden, zodat niet elke run vraagt.
 const templateStatusCache = new Map();
-async function isTemplateApproved(name, lang) {
+async function templateStatus(name, lang) {
   const c = cfg();
-  if (!c.metaWabaId || !c.metaToken || !name) return false;
+  if (!c.metaWabaId || !c.metaToken || !name) return "UNKNOWN";
   const key = `${name}|${lang}`;
   const hit = templateStatusCache.get(key);
-  if (hit && Date.now() < hit.until) return hit.ok;
-  let ok = false;
+  if (hit && Date.now() < hit.until) return hit.status;
+  let status = "UNKNOWN";
   let ttl = 2 * 60000;
   try {
     const url = `https://graph.facebook.com/${c.metaVersion}/${encodeURIComponent(c.metaWabaId)}/message_templates?name=${encodeURIComponent(name)}&fields=name,status,language`;
     const res = await fetch(url, { headers: { Authorization: `Bearer ${c.metaToken}` }, signal: AbortSignal.timeout(15000) });
     const json = await res.json().catch(() => ({}));
     if (res.ok) {
-      ok = (json.data || []).some((t) => t.name === name && t.language === lang && t.status === "APPROVED");
-      ttl = ok ? 30 * 60000 : 10 * 60000;
+      const t = (json.data || []).find((x) => x.name === name && x.language === lang);
+      status = t ? String(t.status || "UNKNOWN").replace(/[^A-Z_]/g, "").slice(0, 30) || "UNKNOWN" : "NOT_FOUND";
+      ttl = status === "APPROVED" ? 30 * 60000 : 10 * 60000;
     }
   } catch (e) {
     console.error(`  ! templatestatus ${name} niet op te vragen: ${e.name}`);
   }
-  templateStatusCache.set(key, { ok, until: Date.now() + ttl });
-  return ok;
+  templateStatusCache.set(key, { status, until: Date.now() + ttl });
+  return status;
+}
+
+// Is een template (in deze taal) goedgekeurd bij Meta? Zonder WABA-id of bij een fout: false
+// (dan gaat de oude, goedgekeurde versie).
+async function isTemplateApproved(name, lang) {
+  return (await templateStatus(name, lang)) === "APPROVED";
 }
 
 // Het variabele stuk van de v2-knop: pad + query van de doel-URL op de winkel, met UTM-labels,
 // zodat Shopify-analytics de WhatsApp-bezoeken herkent. De basis (www.drivemax.nl/) staat vast in de template.
-function shopLinkSuffix(targetUrl, reminder) {
+// medium "test" = testbericht vanuit het dashboard (telt in Shopify niet als herinnering).
+function shopLinkSuffix(targetUrl, reminder, medium = "recovery") {
   const u = new URL(targetUrl);
   u.searchParams.set("utm_source", "whatsapp");
-  u.searchParams.set("utm_medium", "recovery");
+  u.searchParams.set("utm_medium", medium);
   u.searchParams.set("utm_campaign", `herinnering${reminder}`);
   return (u.pathname + u.search).replace(/^\/+/, "");
 }
@@ -637,7 +648,63 @@ const V3_FALLBACK_CODES = new Set([100, 131008, 131009, 131052, 131053, 132000, 
 const TEMPLATE_GONE_CODES = new Set([132001, 132015, 132016]);
 
 function markTemplateUnusable(name, lang) {
-  templateStatusCache.set(`${name}|${lang}`, { ok: false, until: Date.now() + 10 * 60000 });
+  templateStatusCache.set(`${name}|${lang}`, { status: "UNUSABLE", until: Date.now() + 10 * 60000 });
+}
+
+// ---------- Het herinneringsbericht zelf (gedeeld door echte herinneringen en "Stuur test") ----------
+
+// De templatenamen per versie, met of zonder korting.
+function templateSet(withDiscount) {
+  const c = cfg();
+  return withDiscount
+    ? { v5: c.templateWithV5, v3: c.templateWithV3, v2: c.templateWithV2, v1: c.templateWith }
+    : { v5: c.templateWithoutV5, v3: c.templateWithoutV3, v2: c.templateWithoutV2, v1: c.templateWithout };
+}
+
+/**
+ * Welk bericht nu geldt: fototemplate v5 (kortere tekst) zodra Meta die goedkeurde, anders v3; die alleen
+ * als Meta hem goedkeurde én getPhoto() een foto geeft. Anders v2 als die is goedgekeurd, anders v1.
+ * noPhoto = herkansing na een mislukte foto: dan nooit een fototemplate.
+ * Geeft { names (met names.photo = v5 of v3), photo ({ url, name } of null), fallbackKind ("v2"/"v1") }.
+ */
+async function chooseMessage(withDiscount, metaLang, getPhoto, { noPhoto = false } = {}) {
+  const t = templateSet(withDiscount);
+  const photoName = !noPhoto && (await isTemplateApproved(t.v5, metaLang)) ? t.v5 : t.v3;
+  const photo = !noPhoto && (await isTemplateApproved(photoName, metaLang)) ? await getPhoto() : null;
+  const fallbackKind = (await isTemplateApproved(t.v2, metaLang)) ? "v2" : "v1";
+  return { names: { ...t, photo: photoName }, photo, fallbackKind };
+}
+
+/**
+ * Template + parameters van één bericht. kind "v3" = het fototemplate (v3 of v5, uit names.photo).
+ * ctx: { names, photo, discount (bool), pct, fullFirstName, shortFirstName }.
+ */
+function buildMessage(kind, ctx) {
+  const { names, photo, discount, pct, fullFirstName, shortFirstName } = ctx;
+  if (kind === "v3") {
+    return { kind, template: names.photo, firstName: shortFirstName, headerImage: photo.url,
+      params: discount ? [shortFirstName, photo.name, pct] : [shortFirstName, photo.name] };
+  }
+  if (kind === "v2") return { kind, template: names.v2, firstName: shortFirstName, params: discount ? [shortFirstName, pct] : [shortFirstName] };
+  return { kind, template: names.v1, firstName: fullFirstName, params: discount ? [fullFirstName, pct] : [fullFirstName] };
+}
+
+/**
+ * Verstuurt een gebouwd bericht. De linkknop: v1 = korte code achter go.drivemax.nl/r/, v2/v3/v5 = pad op
+ * www.drivemax.nl met UTM (medium "recovery", of "test" voor "Stuur test"). Geeft { res, buttonParam }.
+ */
+function sendReminder(phone, m, metaLang, { linkCode, targetUrl, reminder, optOutButton, medium = "recovery" }) {
+  const buttonParam = m.kind === "v1" ? linkCode : shopLinkSuffix(targetUrl, reminder, medium);
+  return sendTemplate(phone, m.template, metaLang, m.params, { buttonParam, optOutButton, headerImage: m.headerImage })
+    .then((res) => ({ res, buttonParam }));
+}
+
+// Foutmelding van Meta veilig maken: geen link met checkout-sleutel, geen geheimen, nummers of voornaam.
+function cleanMetaError(error, buttonParam, firstName, nameFallback) {
+  let t = `${error.code ?? "?"}: ${error.message}`;
+  if (buttonParam) t = t.split(buttonParam).join("[link]");
+  if (firstName && firstName !== nameFallback && firstName.length >= 2) t = t.split(firstName).join("[naam]");
+  return scrubLog(t.replace(/https?:\/\/\S+/g, "[link]").replace(/\S*(?:checkouts|redirect=|key=|discount\/|utm_)\S*/g, "[link]"), 300);
 }
 
 async function sendTemplate(phone, templateName, metaLang, bodyParams, { buttonParam, optOutButton, headerImage }) {
@@ -1144,24 +1211,14 @@ async function doRun({ dryRun = false } = {}) {
       // v2 en v3 moeten kort blijven: een heel lange voornaam wordt de gewone begroeting.
       const shortFirstName = fullFirstName.length > V2_MAX_NAME ? nameFallback : fullFirstName;
       // Fototemplate: v5 (kortere tekst) zodra Meta die goedkeurde, anders v3. Beide gaan als "v3" (met foto).
-      const v5Name = discount ? c0.templateWithV5 : c0.templateWithoutV5;
-      const v3Name = !photoRetry && (await isTemplateApproved(v5Name, metaLang)) ? v5Name : discount ? c0.templateWithV3 : c0.templateWithoutV3;
-      const v2Name = discount ? c0.templateWithV2 : c0.templateWithoutV2;
       // v3 (productfoto + korte naam) alleen als Meta hem goedkeurde én er een geschikte foto is; bij de
       // herkansing na een mislukte foto nooit. Anders v2 als die is goedgekeurd, anders v1.
-      const photo = !photoRetry && (await isTemplateApproved(v3Name, metaLang)) ? await checkoutPhoto(c) : null;
-      const fallbackKind = (await isTemplateApproved(v2Name, metaLang)) ? "v2" : "v1";
-      const pct = discount?.percentText;
-      const messageFor = (kind) => {
-        if (kind === "v3") {
-          return { kind, template: v3Name, firstName: shortFirstName, headerImage: photo.url,
-            params: discount ? [shortFirstName, photo.name, pct] : [shortFirstName, photo.name] };
-        }
-        if (kind === "v2") return { kind, template: v2Name, firstName: shortFirstName, params: discount ? [shortFirstName, pct] : [shortFirstName] };
-        const firstName = fullFirstName;
-        return { kind, template: discount ? c0.templateWith : c0.templateWithout, firstName, params: discount ? [firstName, pct] : [firstName] };
-      };
-      let msg = messageFor(photo ? "v3" : fallbackKind);
+      // Dezelfde keuze en opbouw gebruikt "Stuur test" in het dashboard (chooseMessage/buildMessage).
+      const choice = await chooseMessage(!!discount, metaLang, () => checkoutPhoto(c), { noPhoto: photoRetry });
+      const { fallbackKind } = choice;
+      const msgCtx = { ...choice, discount: !!discount, pct: discount?.percentText, fullFirstName, shortFirstName };
+      const messageFor = (kind) => buildMessage(kind, msgCtx);
+      let msg = messageFor(choice.photo ? "v3" : fallbackKind);
       const targetUrl = discount ? discountUrl(c.abandonedCheckoutUrl, discount.code) : c.abandonedCheckoutUrl;
       const plan = {
         checkout: c.name, reminder: r.n, phone: maskPhone(phone), country, template: msg.template,
@@ -1202,18 +1259,10 @@ async function doRun({ dryRun = false } = {}) {
       }
 
       const optOutButton = now.optOutButton !== false;
-      const sendMsg = (m) => {
-        const buttonParam = m.kind === "v1" ? linkCode : shopLinkSuffix(targetUrl, r.n);
-        return sendTemplate(phone, m.template, metaLang, m.params, { buttonParam, optOutButton, headerImage: m.headerImage })
-          .then((res) => ({ res, buttonParam }));
-      };
+      const sendMsg = (m) => sendReminder(phone, m, metaLang, { linkCode, targetUrl, reminder: r.n, optOutButton });
       let { res, buttonParam } = await sendMsg(msg);
       // Foutmelding van Meta veilig maken: geen link met checkout-sleutel, geen geheimen, nummers of voornaam.
-      const metaErr = () => {
-        let t = `${res.error.code ?? "?"}: ${res.error.message}`.split(buttonParam).join("[link]");
-        if (msg.firstName !== nameFallback && msg.firstName.length >= 2) t = t.split(msg.firstName).join("[naam]");
-        return scrubLog(t.replace(/https?:\/\/\S+/g, "[link]").replace(/\S*(?:checkouts|redirect=|key=|discount\/|utm_)\S*/g, "[link]"), 300);
-      };
+      const metaErr = () => cleanMetaError(res.error, buttonParam, msg.firstName, nameFallback);
       // v3 zeker geweigerd om de foto, de kop of het template: meteen zonder foto (v2, anders v1).
       if (msg.kind === "v3" && !res.ok && !res.unclear && V3_FALLBACK_CODES.has(Number(res.error.code))) {
         console.error(`  ! ${msg.template} → ${maskPhone(phone)} geweigerd (${metaErr()}); zelfde bericht zonder foto (${c.name})`);
@@ -1267,9 +1316,329 @@ async function doRun({ dryRun = false } = {}) {
 
 const getLastRun = () => lastRun;
 
+// ---------- "Stuur test" vanuit het dashboard ----------
+// Stijn ziet hoe een herinnering op zijn telefoon binnenkomt, zonder op een echte verlaten checkout te
+// wachten. Zelfde keuze, parameters, foto en knoppen als een echte herinnering (chooseMessage, buildMessage,
+// sendReminder, pickPhoto). Alleen naar een nummer dat bij Testnummers staat. Testberichten staan in een
+// eigen tabel (test_messages): ze tellen niet mee in de cijfers, de afkoelperiode of de afmeldingen.
+
+const TEST_LIMIT_PER_HOUR = 10; // Meta rekent per marketingbericht
+const TEST_KINDS = ["auto", "v5", "v3", "v2", "v1"];
+const TEST_LANG = "nl"; // testnummers zijn NL/BE; de templates bestaan alleen in het Nederlands
+const TEST_MEDIUM = "test"; // utm_medium van de knop
+
+const TEST_PRODUCT_FIELDS = `
+  id title handle status tags
+  korteNaam: metafield(namespace: "dmx", key: "korte_naam") { value }
+  dmxTitel: metafield(namespace: "dmx", key: "titel") { value }
+  featuredMedia { ... on MediaImage { image { url } } }
+  priceRangeV2 { minVariantPrice { amount } }`;
+const TEST_PRODUCTS_QUERY = `
+  query TestProducts($cursor: String) {
+    products(first: 100, after: $cursor, query: "status:active", sortKey: TITLE) {
+      pageInfo { hasNextPage endCursor }
+      nodes { ${TEST_PRODUCT_FIELDS} }
+    }
+  }`;
+const TEST_PRODUCT_QUERY = `
+  query TestProduct($id: ID!) {
+    product(id: $id) { ${TEST_PRODUCT_FIELDS} }
+  }`;
+
+// Een product als winkelwagenregel, zodat precies dezelfde foto- en naamkeuze geldt als bij een klant
+// (pickPhoto: alleen de hoofdfoto van de Shopify-CDN; geen cadeau, verzekerde verzending of product van € 0).
+function productAsLine(p) {
+  const price = String(p?.priceRangeV2?.minVariantPrice?.amount ?? "0");
+  return { title: p?.title, originalTotalPriceSet: { shopMoney: { amount: price } }, discountedTotalPriceSet: { shopMoney: { amount: price } }, product: p };
+}
+
+// Actief product met foto → { id, title, name, photo, thumb, path }, anders null.
+function testProduct(p) {
+  if (!p || p.status !== "ACTIVE" || !/^gid:\/\/shopify\/Product\/\d{1,20}$/.test(String(p.id || "")) || !p.handle) return null;
+  const photo = pickPhoto([productAsLine(p)]);
+  if (!photo) return null;
+  const thumb = new URL(photo.url);
+  thumb.searchParams.set("width", "120");
+  return {
+    id: p.id, title: cleanName(p.title).slice(0, 120), name: photo.name, photo, thumb: thumb.toString(),
+    path: `/products/${encodeURIComponent(String(p.handle))}`,
+  };
+}
+
+let testProductsCache = { at: 0, list: null };
+async function listTestProducts() {
+  if (testProductsCache.list && Date.now() - testProductsCache.at < 10 * 60000) return testProductsCache.list;
+  let nodes = [];
+  let cursor = null;
+  let pages = 0;
+  do {
+    const data = await shopifyGraphQL(TEST_PRODUCTS_QUERY, { cursor });
+    nodes = nodes.concat(data.products?.nodes || []);
+    const pi = data.products?.pageInfo || {};
+    cursor = pi.hasNextPage ? pi.endCursor : null;
+  } while (cursor && ++pages < 5);
+  const list = nodes.map(testProduct).filter(Boolean).sort((a, b) => a.name.localeCompare(b.name, "nl"));
+  testProductsCache = { at: Date.now(), list };
+  return list;
+}
+
+const TEMPLATE_LABELS = {
+  APPROVED: "goedgekeurd", PENDING: "in beoordeling", IN_APPEAL: "in beoordeling (bezwaar)", REJECTED: "afgekeurd",
+  PAUSED: "gepauzeerd", DISABLED: "uitgeschakeld", NOT_FOUND: "nog niet ingediend",
+  UNUSABLE: "net geweigerd door Meta", UNKNOWN: "onbekend",
+};
+const templateLabel = (st) => TEMPLATE_LABELS[st] || String(st || "onbekend").toLowerCase().replace(/_/g, " ");
+
+// Wat een klant nu krijgt (met een productfoto): v5 → v3 → v2 → v1, zoals chooseMessage.
+function autoKind(st) {
+  if (st.v5.status === "APPROVED") return "v5";
+  if (st.v3.status === "APPROVED") return "v3";
+  if (st.v2.status === "APPROVED") return "v2";
+  return "v1";
+}
+
+// Meta-foutcodes bij het versturen, in gewone taal.
+const SEND_ERRORS = {
+  ...STATUS_ERRORS,
+  10: "het Meta-token mag dit niet (rechten)",
+  100: "Meta vond een parameter ongeldig",
+  190: "het Meta-token (META_TOKEN) is verlopen of ongeldig",
+  200: "het Meta-token mag dit niet (rechten)",
+  368: "het WhatsApp-account is tijdelijk geblokkeerd door Meta",
+  130429: "te veel berichten tegelijk (limiet van Meta)",
+  131008: "er ontbreekt een verplichte parameter",
+  131009: "een parameter klopt niet",
+  131021: "afzender en ontvanger zijn hetzelfde nummer",
+  131030: "dit nummer staat niet op de lijst van toegestane ontvangers bij Meta",
+  131031: "het WhatsApp-account is vergrendeld",
+  131050: "dit nummer heeft marketing van Drivemax uitgezet in WhatsApp",
+  132000: "het aantal parameters klopt niet met de template",
+  132001: "de template bestaat niet (in het Nederlands) bij Meta",
+  132005: "de tekst wordt te lang na het invullen",
+  132007: "Meta vindt de inhoud in strijd met het beleid",
+  132012: "een parameter heeft de verkeerde vorm",
+  132015: "de template is gepauzeerd door Meta",
+  132016: "de template is uitgeschakeld door Meta",
+  133010: "het afzendnummer is niet geregistreerd bij Meta",
+};
+function sendErrorText(code, cleaned) {
+  const known = code != null && SEND_ERRORS[code];
+  // Onbekende code: Meta's eigen (opgeschoonde) tekst erbij, anders weet niemand wat er mis is.
+  return known ? `${code}: ${known}` : `${cleaned}`;
+}
+
+// Wat er voor een test in Railway moet staan (alleen namen, nooit waarden).
+function testMissingConfig() {
+  const c = cfg();
+  const missing = [];
+  if (!c.store) missing.push("SHOPIFY_STORE");
+  if (!c.shopifyToken && !(c.clientId && c.clientSecret)) missing.push("SHOPIFY_CLIENT_ID + SHOPIFY_CLIENT_SECRET");
+  if (!c.metaPhoneId) missing.push("META_PHONE_ID");
+  if (!c.metaToken) missing.push("META_TOKEN");
+  return missing;
+}
+
+// Voornaam in de test: de naam van de login (ADMIN_USER, standaard "stijn" → "Stijn").
+function testFirstName(sentBy, fallback) {
+  const raw = cleanParam(String(sentBy || "").replace(/[^\p{L}\p{M}' -]/gu, ""));
+  return raw ? raw.charAt(0).toUpperCase() + raw.slice(1) : fallback;
+}
+
+// Alles voor het testblok in het dashboard: testnummers, templates met Meta-status, korting, producten, limiet.
+async function testOptions() {
+  const db = getDb();
+  const s = await db.getSettings();
+  const missing = testMissingConfig();
+  const templates = {};
+  for (const withDiscount of [true, false]) {
+    const names = templateSet(withDiscount);
+    const st = {};
+    for (const kind of ["v5", "v3", "v2", "v1"]) {
+      const status = missing.length ? "UNKNOWN" : await templateStatus(names[kind], TEST_LANG);
+      st[kind] = { name: names[kind], status, label: templateLabel(status), approved: status === "APPROVED" };
+    }
+    st.auto = autoKind(st);
+    templates[withDiscount ? "with" : "without"] = st;
+  }
+  const code = s.discount?.code || "";
+  let discount = { code, ok: false, reason: "Geen kortingscode ingesteld" };
+  if (code && !missing.length) {
+    const info = await getDiscountInfo(code, s.discount?.minHoursLeft ?? 24);
+    discount = { code, ok: info.ok, percentText: info.percentText || null, reason: info.ok ? null : info.reason || "code niet bruikbaar" };
+  }
+  let products = [];
+  let productsError = null;
+  if (!missing.length) {
+    try {
+      products = await listTestProducts();
+    } catch (e) {
+      console.error(`  ! testproducten niet op te halen: ${scrubLog(e.message, 160)}`);
+      productsError = "Producten niet op te halen uit Shopify (heeft de app read_products?)";
+    }
+  }
+  const def = products.find((p) => /^plugwave\b/i.test(p.name) || /^plugwave\b/i.test(p.title)) || products[0] || null;
+  const usage = await db.testUsage();
+  return {
+    phones: (s.testPhones || []).map((p) => ({ phone: p, masked: maskPhone(p) })),
+    templates, discount,
+    products: products.map(({ id, title, name, thumb }) => ({ id, title, name, thumb })),
+    defaultProductId: def ? def.id : null, productsError,
+    limit: { max: TEST_LIMIT_PER_HOUR, used: usage.used, resetAt: usage.resetAt },
+    optOutButton: s.optOutButton !== false, missing,
+  };
+}
+
+let testBusy = false;
+
+/**
+ * Eén testbericht naar een testnummer. Geeft { status (HTTP), ok?, error?, ... }.
+ * template: "auto" (wat een klant nu krijgt) of "v5"/"v3"/"v2"/"v1"; productId: Shopify-product-id;
+ * withDiscount: true/false; sentBy: de ingelogde gebruiker.
+ */
+async function sendTestReminder({ phone, template, productId, withDiscount, sentBy } = {}) {
+  const kind = String(template || "");
+  if (!TEST_KINDS.includes(kind)) return { status: 400, error: "Kies een template" };
+  if (typeof withDiscount !== "boolean") return { status: 400, error: "Kies met of zonder korting" };
+  const pid = String(productId || "");
+  if (!/^gid:\/\/shopify\/Product\/\d{1,20}$/.test(pid)) return { status: 400, error: "Kies een product" };
+  const missing = testMissingConfig();
+  if (missing.length) return { status: 503, error: `Nog niet ingesteld in Railway: ${missing.join(", ")}` };
+  // Eén test tegelijk (dubbelklik); de limiet zelf staat in de database.
+  if (testBusy) return { status: 409, error: "Er wordt al een test verstuurd; wacht even" };
+  testBusy = true;
+  try {
+    return await doTestSend({ phone, kind, pid, withDiscount, sentBy });
+  } finally {
+    testBusy = false;
+  }
+}
+
+async function doTestSend({ phone, kind, pid, withDiscount, sentBy }) {
+  const db = getDb();
+  const c = cfg();
+  const s = await db.getSettings();
+
+  // Alleen naar een nummer dat bij Testnummers staat (geen vrij invulveld).
+  const testPhones = s.testPhones || [];
+  if (!testPhones.length) return { status: 400, error: "Er staat nog geen testnummer bij de instellingen. Vul je eigen 06-nummer in bij Testnummers en sla op." };
+  const to = String(phone || "").replace(/\D/g, "");
+  if (!testPhones.includes(to)) return { status: 403, error: "Testen kan alleen naar een nummer dat bij Testnummers staat." };
+
+  // Product vers uit Shopify: actief, met hoofdfoto (zelfde foto en korte naam als bij een klant).
+  let product;
+  try {
+    const data = await shopifyGraphQL(TEST_PRODUCT_QUERY, { id: pid });
+    product = testProduct(data?.product);
+  } catch (e) {
+    console.error(`  ! testproduct niet op te halen: ${scrubLog(e.message, 160)}`);
+    return { status: 502, error: "Het product is niet op te halen uit Shopify. Probeer het zo nog eens." };
+  }
+  if (!product) return { status: 400, error: "Dit product is niet actief of heeft geen hoofdfoto in Shopify." };
+
+  // Korting: vers in Shopify gecontroleerd, net als vlak vóór een echte herinnering.
+  let discount = null;
+  if (withDiscount) {
+    const code = s.discount?.code;
+    if (!code) return { status: 409, discountProblem: true, error: "Er is geen kortingscode ingesteld; kies 'zonder korting'." };
+    const info = await getDiscountInfo(code, s.discount.minHoursLeft ?? 24, { fresh: true });
+    if (!info.ok) {
+      return { status: 409, discountProblem: true,
+        error: `Kortingscode ${code} werkt nu niet (${info.reason || "niet bruikbaar"}). Klanten krijgen nu het bericht zonder korting; kies 'zonder korting'.` };
+    }
+    discount = info;
+  }
+
+  const nameFallback = s.nameFallback?.[TEST_LANG] || "there";
+  const fullFirstName = testFirstName(sentBy, nameFallback);
+  const shortFirstName = fullFirstName.length > V2_MAX_NAME ? nameFallback : fullFirstName;
+
+  // Template: automatisch precies zoals bij een klant, of de gekozen versie (alleen als Meta hem goedkeurde).
+  let choice;
+  let firstKind;
+  const notApproved = (k, name, st) => ({
+    status: 409, notApproved: true, template: name, templateStatus: st,
+    error: `${k} (${name}) is ${templateLabel(st)} bij Meta. Versturen kan pas als Meta hem goedkeurt.`,
+  });
+  if (kind === "auto") {
+    choice = await chooseMessage(withDiscount, TEST_LANG, async () => product.photo);
+    firstKind = choice.photo ? "v3" : choice.fallbackKind;
+    if (firstKind === "v1") {
+      // v1 is de laatste terugval; is die ook niet goedgekeurd, dan krijgt een klant nu niets.
+      const st = await templateStatus(choice.names.v1, TEST_LANG);
+      if (st !== "APPROVED") return notApproved("v1", choice.names.v1, st);
+    }
+  } else {
+    const names = templateSet(withDiscount);
+    const st = await templateStatus(names[kind], TEST_LANG);
+    if (st !== "APPROVED") return notApproved(kind, names[kind], st);
+    const photoKind = kind === "v5" || kind === "v3";
+    choice = { names: { ...names, photo: photoKind ? names[kind] : names.v3 }, photo: photoKind ? product.photo : null, fallbackKind: kind === "v1" ? "v1" : "v2" };
+    firstKind = photoKind ? "v3" : kind;
+  }
+  const ctx = { ...choice, discount: !!discount, pct: discount?.percentText, fullFirstName, shortFirstName };
+  let msg = buildMessage(firstKind, ctx);
+
+  // Knop: de productpagina op www.drivemax.nl (er is geen echte checkout), met de code erop als er korting is.
+  const productUrl = c.shopLinkBase + product.path;
+  const targetUrl = discount ? discountUrl(productUrl, discount.code) : productUrl;
+  // v1 heeft een korte link (go.drivemax.nl/r/...): die wijst naar hetzelfde adres, met utm_medium=test.
+  const linkUrl = `${c.shopLinkBase}/${shopLinkSuffix(targetUrl, 1, TEST_MEDIUM)}`;
+
+  // Eerst vastleggen (met de limiet van 10 per uur), dan versturen.
+  const claim = await db.claimTestSend({
+    sentBy: sentBy || null, phoneMasked: maskPhone(to), firstName: msg.firstName, template: msg.template,
+    product: product.name, discountCode: discount ? discount.code : null, linkUrl,
+  }, TEST_LIMIT_PER_HOUR);
+  if (claim.limited) {
+    const at = claim.resetAt ? new Date(claim.resetAt).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Amsterdam" }) : null;
+    return { status: 429, limited: true, used: claim.used, max: TEST_LIMIT_PER_HOUR,
+      error: `Limiet bereikt: hooguit ${TEST_LIMIT_PER_HOUR} tests per uur${at ? `. Weer mogelijk vanaf ${at}` : ""}.` };
+  }
+
+  const opts = { linkCode: claim.linkCode, targetUrl, reminder: 1, optOutButton: s.optOutButton !== false, medium: TEST_MEDIUM };
+  let note = null;
+  let { res, buttonParam } = await sendReminder(to, msg, TEST_LANG, opts);
+  const metaErr = () => cleanMetaError(res.error, buttonParam, msg.firstName, nameFallback);
+  // Automatisch: precies als een echte herinnering. Weigert Meta de foto/het fototemplate zeker, dan
+  // meteen hetzelfde bericht zonder foto (v2, anders v1).
+  if (kind === "auto" && msg.kind === "v3" && !res.ok && !res.unclear && V3_FALLBACK_CODES.has(Number(res.error.code))) {
+    const first = msg.template;
+    note = `${first} werd geweigerd (${sendErrorText(res.error.code, metaErr())}); daarom zonder foto verstuurd, net als bij een klant.`;
+    console.error(`  ! TEST ${first} geweigerd (${metaErr()}); zelfde bericht zonder foto`);
+    if (TEMPLATE_GONE_CODES.has(Number(res.error.code))) markTemplateUnusable(first, TEST_LANG);
+    msg = buildMessage(choice.fallbackKind, ctx);
+    ({ res, buttonParam } = await sendReminder(to, msg, TEST_LANG, opts));
+  } else if (!res.ok && !res.unclear && TEMPLATE_GONE_CODES.has(Number(res.error.code))) {
+    markTemplateUnusable(msg.template, TEST_LANG);
+  }
+
+  const version = Object.keys(choice.names).find((k) => k !== "photo" && choice.names[k] === msg.template) || "?";
+  if (res.ok) {
+    await db.finishTestSend(claim.id, { status: "sent", waMessageId: res.id, template: msg.template });
+    console.log(`  ✓ TEST ${msg.template} verstuurd naar een testnummer${sentBy ? ` (door ${oneLine(sentBy, 30)})` : ""}`);
+    return { status: 200, ok: true, id: res.id, template: msg.template, version, note, used: claim.used, max: TEST_LIMIT_PER_HOUR };
+  }
+  const err = metaErr();
+  if (res.unclear) {
+    await db.finishTestSend(claim.id, { status: "unknown", error: err, template: msg.template });
+    console.error(`  ? TEST ${msg.template}: onduidelijk (${err})`);
+    return { status: 502, unclear: true, template: msg.template, version, note, used: claim.used, max: TEST_LIMIT_PER_HOUR,
+      error: "Onduidelijk antwoord van Meta: misschien komt het bericht toch binnen. Kijk eerst op je telefoon voordat je opnieuw test." };
+  }
+  // Duidelijk geweigerd. Een test zet nooit iemand op de afmeldlijst (ook niet bij 131050).
+  await db.finishTestSend(claim.id, { status: "failed", error: err, template: msg.template });
+  console.error(`  ✗ TEST ${msg.template}: ${err}`);
+  return { status: 502, ok: false, template: msg.template, version, note, used: claim.used, max: TEST_LIMIT_PER_HOUR,
+    error: `Meta weigerde het bericht: ${sendErrorText(res.error.code, err)}` };
+}
+
 module.exports = {
   runRecovery,
   isTemplateApproved,
+  templateStatus,
+  sendTestReminder,
+  testOptions,
+  TEST_LIMIT_PER_HOUR,
   shopLinkSuffix,
   pickPhoto,
   photoUrl,

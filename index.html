@@ -110,6 +110,26 @@
   .reply textarea:focus{outline:none;border-color:var(--wa)}
   .reply small{display:block;width:100%;font-size:.62rem;color:var(--dim)}
   .closed{margin-top:12px;font-size:.72rem;color:var(--r2);border:1px dashed var(--line);border-radius:6px;padding:9px 12px}
+  /* test */
+  .tag.test{background:#2B2550;color:#B9A8FF}
+  tr.is-test td{color:var(--dim)}
+  .t-field{padding:10px 0;border-bottom:1px solid var(--line);font-size:.76rem}
+  .t-field label{display:block;color:var(--txt)}
+  .t-field small{display:block;color:var(--dim);font-size:.64rem;margin-top:2px}
+  .t-field select{width:100%;margin-top:8px}
+  .t-prod{display:flex;gap:10px;align-items:center;margin-top:8px}
+  .t-prod img{width:44px;height:44px;border-radius:6px;object-fit:cover;background:var(--bg);border:1px solid var(--line);flex-shrink:0}
+  .t-prod select{margin-top:0;min-width:0;flex:1}
+  .t-seg{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:8px}
+  .t-seg button{width:auto;margin:0;background:none;border:1px solid var(--line);color:var(--dim);padding:8px 6px;font-size:.72rem}
+  .t-seg button.on{border-color:var(--wa);color:var(--wa)}
+  .t-seg button:disabled{opacity:.45;cursor:not-allowed}
+  #tSend:disabled{opacity:.5;cursor:not-allowed;filter:none}
+  .t-msg{font-size:.68rem;margin-top:8px;line-height:1.45}
+  .t-msg.bad{color:var(--r2)}
+  .t-res{margin-top:12px}
+  .t-res .okbox,.t-res .warn{margin-top:0;overflow-wrap:anywhere}
+  .t-res code{font-size:.66rem;opacity:.85}
   @media(max-width:860px){.grid{grid-template-columns:1fr}.pipeline{grid-template-columns:repeat(2,1fr);gap:10px}.pipeline::before{display:none}.stage{margin:0}.bubble{max-width:92%}}
 </style>
 </head>
@@ -152,6 +172,9 @@
     <div>
       <h2>Instellingen</h2>
       <div class="box" id="settings"></div>
+
+      <h2>Test op je telefoon</h2>
+      <div class="box" id="testbox"><div class="empty">laden…</div></div>
     </div>
   </div>
   </div>
@@ -172,7 +195,7 @@ async function load(){
   renderAlerts(d);
   renderPipeline(d);
   renderChart(d.stats.perDay);
-  renderRecent(d.stats.recent);
+  renderRecent(d.stats.recent,d.stats.recentTests);
   if(!DIRTY)renderSettings(d); // niet overschrijven waar Stijn net mee bezig is
   const last=d.stats.recent.find(m=>m.status==="sent")?.sent_at;
   const run=d.lastRun?.at?new Date(d.lastRun.at).toLocaleTimeString("nl-NL",{hour:"2-digit",minute:"2-digit"}):"nog niet";
@@ -228,10 +251,30 @@ function statusTag(m){
   return m.recovered_at?`<span class="tag ok">teruggekomen</span>`:`<span class="tag r${m.reminder}">${m.reminder===1?"H1":"H2"}</span>`;
 }
 
-function renderRecent(recent){
-  if(!recent.length){$("recent").innerHTML=`<div class="empty">Nog geen berichten verstuurd. Na de eerste run met activiteit verschijnt alles hier.</div>`;return}
+// Versie (v1–v5) uit de templatenaam, voor het label bij een test.
+const tplVersion=n=>{const m=String(n||"").match(/_v(\d)$/);return m?"v"+m[1]:(n?"v1":"?")};
+
+function testStatusTag(m){
+  if(m.status==="sent")return `<span class="tag ok">verstuurd</span>`;
+  return statusTag(m);
+}
+
+function renderRecent(recent,tests){
+  // Testberichten (knop "Stuur test") staan ertussen met het label TEST; ze tellen nergens mee.
+  const rows=[...recent,...(tests||[]).map(t=>({...t,isTest:true}))].sort((a,b)=>new Date(b.sent_at)-new Date(a.sent_at)).slice(0,30);
+  if(!rows.length){$("recent").innerHTML=`<div class="empty">Nog geen berichten verstuurd. Na de eerste run met activiteit verschijnt alles hier.</div>`;return}
   $("recent").innerHTML=`<table><thead><tr><th>Tijd</th><th>Checkout</th><th>Naam</th><th>Land</th><th>Product</th><th>Korting</th><th>Status</th><th>Klik</th><th style="text-align:right">Wagen</th></tr></thead><tbody>
-  ${recent.map(m=>`<tr>
+  ${rows.map(m=>m.isTest?`<tr class="is-test" title="Testbericht vanuit het dashboard; telt niet mee in de cijfers">
+    <td>${new Date(m.sent_at).toLocaleString("nl-NL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td>
+    <td><span class="tag test">TEST</span> ${esc(tplVersion(m.template))}</td>
+    <td>${esc(m.first_name)} <span style="color:var(--dim)">+${esc(m.phone_masked)}</span></td>
+    <td><span style="color:var(--dim)">—</span></td>
+    <td>${esc((m.product||"").slice(0,30))}</td>
+    <td>${m.discount_code?esc(m.discount_code):`<span style="color:var(--dim)">—</span>`}</td>
+    <td>${testStatusTag(m)}</td>
+    <td>${m.clicks?`<span style="color:var(--wa)">${Number(m.clicks)}×</span>`:`<span style="color:var(--dim)">0</span>`}</td>
+    <td class="amt"><span style="color:var(--dim)">—</span></td>
+  </tr>`:`<tr>
     <td>${new Date(m.sent_at).toLocaleString("nl-NL",{day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"})}</td>
     <td>${esc(m.checkout_name)}</td>
     <td>${esc(m.first_name)} <span style="color:var(--dim)">+${esc(m.phone_masked)}</span></td>
@@ -349,7 +392,7 @@ async function save(){
   if(body.enabled&&!body.testMode&&!(S.enabled&&!S.testMode)&&!confirm("Versturen naar echte klanten aanzetten? Zet eerst de automatische winkelwagen-berichten in CK uit, anders krijgen klanten er twee."))return;
   const r=await fetch("/api/settings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
   const d=await r.json().catch(()=>({}));
-  if(r.ok){DIRTY=false;$("saved").classList.add("show");setTimeout(()=>$("saved").classList.remove("show"),2000);load()}
+  if(r.ok){DIRTY=false;$("saved").classList.add("show");setTimeout(()=>$("saved").classList.remove("show"),2000);load();loadTest()}
   else alert("Opslaan mislukt: "+(d.error||r.status));
 }
 
@@ -368,6 +411,107 @@ async function runNow(btn,dry){
       alert(`Run klaar: ${d.sent} verstuurd (${d.withDiscount} met korting), ${d.failed} mislukt, ${d.unknown||0} onduidelijk (telt als verstuurd), ${d.checkouts} checkouts bekeken.\n${skipTxt}`);
     }
   }finally{btn.textContent=label;btn.disabled=false;load()}
+}
+
+// ---------- Test op je telefoon ("Stuur test") ----------
+// Verstuurt een echte herinnering (zelfde template, foto en knoppen) naar een van de testnummers.
+let TO=null; // opties van de server
+const TSEL={phone:null,tpl:"auto",product:null,disc:true}; // keuzes (blijven staan bij verversen)
+let TBUSY=false;
+const TPL_DESC={v5:"foto + korte tekst",v3:"foto + productnaam",v2:"korte tekst, zonder foto",v1:"oude tekst, link via go.drivemax.nl"};
+
+async function loadTest(){
+  try{
+    const r=await fetch("/api/test/options");const d=await r.json();
+    if(!r.ok)throw new Error(d.error||r.status);
+    TO=d;
+  }catch(e){$("testbox").innerHTML=`<div class="warn" style="margin-top:0">Testblok laden mislukt: ${esc(e.message)}</div>`;return}
+  if(!TO.phones.some(p=>p.phone===TSEL.phone))TSEL.phone=TO.phones[0]?.phone||null;
+  if(!TO.products.some(p=>p.id===TSEL.product))TSEL.product=TO.defaultProductId;
+  if(!TO.discount.ok)TSEL.disc=false;
+  renderTest();
+}
+
+function renderTest(){
+  const o=TO;if(!o)return;
+  if(o.missing&&o.missing.length){$("testbox").innerHTML=`<div class="note" style="margin-top:0">Testen kan pas als dit in Railway staat: <b>${esc(o.missing.join(", "))}</b>.</div>`;return}
+  if(!o.phones.length){$("testbox").innerHTML=`<div class="note" style="margin-top:0">Nog geen testnummer. Vul je eigen 06-nummer in bij <b>Testnummers</b> (hierboven) en sla op; daarna kun je hier een test sturen.</div>`;return}
+  const st=o.templates[TSEL.disc?"with":"without"];
+  const pct=o.discount.percentText;
+  const left=Math.max(0,o.limit.max-o.limit.used);
+  const prod=o.products.find(p=>p.id===TSEL.product);
+  $("testbox").innerHTML=`
+    <div class="t-field" style="padding-top:0">
+      <label>Naar</label><small>alleen je testnummers (instellingen)</small>
+      <select id="tPhone">${o.phones.map(p=>`<option value="${esc(p.phone)}" ${p.phone===TSEL.phone?"selected":""}>+${esc(p.phone)}</option>`).join("")}</select>
+    </div>
+    <div class="t-field">
+      <label>Template</label><small>automatisch = wat een klant nu krijgt</small>
+      <select id="tTpl">
+        <option value="auto" ${TSEL.tpl==="auto"?"selected":""}>Automatisch · nu ${esc(st.auto)}</option>
+        ${["v5","v3","v2","v1"].map(k=>`<option value="${k}" ${TSEL.tpl===k?"selected":""}>${k} · ${esc(TPL_DESC[k])} · ${esc(st[k].label)}</option>`).join("")}
+      </select>
+      <div class="t-msg" id="tTplNote"></div>
+    </div>
+    <div class="t-field">
+      <label>Product</label><small>actieve producten met hoofdfoto</small>
+      ${o.products.length?`<div class="t-prod">${prod?`<img src="${esc(prod.thumb)}" alt="">`:""}<select id="tProduct">${o.products.map(p=>`<option value="${esc(p.id)}" ${p.id===TSEL.product?"selected":""}>${esc(p.name)}</option>`).join("")}</select></div>`
+        :`<div class="t-msg bad">${esc(o.productsError||"Geen actieve producten met foto gevonden.")}</div>`}
+    </div>
+    <div class="t-field">
+      <label>Korting</label><small>${o.discount.code?`code ${esc(o.discount.code)} uit de instellingen`:"geen code ingesteld"}</small>
+      <div class="t-seg">
+        <button type="button" data-disc="1" class="${TSEL.disc?"on":""}" ${o.discount.ok?"":"disabled"}>Met korting${pct?` (${esc(pct)}%)`:""}</button>
+        <button type="button" data-disc="0" class="${TSEL.disc?"":"on"}">Zonder korting</button>
+      </div>
+      ${o.discount.ok?"":`<div class="t-msg bad">Met korting kan nu niet: ${esc(o.discount.reason||"code werkt niet")}.</div>`}
+    </div>
+    <button type="button" id="tSend">Stuur test</button>
+    <div class="t-res" id="tRes"></div>
+    <div class="note">Elke test is een echt marketingbericht en kost bij Meta hetzelfde als een herinnering. Hooguit ${o.limit.max} per uur; <b>nog ${left}</b> dit uur. Tests tellen niet mee in de cijfers, de afkoelperiode of de afmeldlijst. De knop in het bericht opent de productpagina (utm_medium=test).${o.optOutButton?" Tik je op “Geen berichten meer”, dan word je echt afgemeld, net als een klant.":""}</div>`;
+  $("tPhone").onchange=e=>{TSEL.phone=e.target.value};
+  $("tTpl").onchange=e=>{TSEL.tpl=e.target.value;updateTestButton()};
+  if($("tProduct"))$("tProduct").onchange=e=>{TSEL.product=e.target.value;renderTest()};
+  document.querySelectorAll("[data-disc]").forEach(b=>b.onclick=()=>{TSEL.disc=b.dataset.disc==="1";renderTest()});
+  $("tSend").onclick=sendTest;
+  updateTestButton();
+}
+
+// Niet-goedgekeurde template of iets ontbreekt: knop uit, met de reden erbij.
+function updateTestButton(){
+  const o=TO;const st=o.templates[TSEL.disc?"with":"without"];
+  const k=TSEL.tpl==="auto"?st.auto:TSEL.tpl;
+  let why="";
+  if(!st[k].approved)why=TSEL.tpl==="auto"
+    ?`Een klant krijgt nu ${k}, maar die is ${st[k].label} bij Meta: er gaat nu niets uit.`
+    :`${k} is ${st[k].label} bij Meta. Versturen kan pas als Meta hem goedkeurt.`;
+  else if(!TSEL.product)why="Kies een product.";
+  else if(o.limit.used>=o.limit.max)why=`Limiet bereikt: hooguit ${o.limit.max} tests per uur.`;
+  const n=$("tTplNote");
+  n.className="t-msg"+(why?" bad":"");
+  n.textContent=why||(TSEL.tpl==="auto"?`Stuurt ${k} (${st[k].name}).`:`${st[k].name}`);
+  $("tSend").disabled=!!why||TBUSY;
+}
+
+async function sendTest(){
+  if(TBUSY)return;
+  TBUSY=true;const b=$("tSend");b.disabled=true;b.textContent="Bezig…";
+  const out=$("tRes");out.innerHTML="";
+  let d={},r=null;
+  try{
+    r=await fetch("/api/test/send",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({phone:TSEL.phone,template:TSEL.tpl,productId:TSEL.product,withDiscount:TSEL.disc})});
+    d=await r.json().catch(()=>({}));
+  }catch(e){d={unclear:true,error:"Geen antwoord van de server. Kijk eerst op je telefoon voordat je opnieuw test."}}
+  TBUSY=false;b.textContent="Stuur test";
+  await loadTest(); // limiet en status bijwerken
+  const res=$("tRes");
+  if(!res){alert(d.ok?`Verstuurd: ${d.template} (bericht-id ${d.id})`:(d.error||"Versturen mislukt"));load();return}
+  if(r&&r.ok&&d.ok){
+    res.innerHTML=`<div class="okbox">Verstuurd ✓ · ${esc(d.version)} (${esc(d.template)})<br><code>bericht-id ${esc(d.id)}</code>${d.note?`<br><span style="color:var(--r2)">${esc(d.note)}</span>`:""}</div>`;
+  }else{
+    res.innerHTML=`<div class="warn">${esc(d.error||("Versturen mislukt ("+(r?r.status:"?")+")"))}${d.note?`<br>${esc(d.note)}`:""}</div>`;
+  }
+  load();
 }
 
 // ---------- Berichten van klanten ----------
@@ -506,6 +650,7 @@ async function testMail(){
 }
 
 load();
+loadTest();
 showTab(location.hash==="#berichten"?"berichten":"overzicht");
 loadMessages();
 setInterval(load,120000); // ververs elke 2 min

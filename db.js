@@ -6,6 +6,8 @@
  * - opt_outs: klanten die zich hebben afgemeld (nooit meer benaderen)
  * - inbound_messages: berichten die klanten ons sturen (Berichten in het dashboard)
  * - outbound_replies: onze gewone antwoorden daarop (alleen binnen 24 uur)
+ * - test_messages: testberichten vanuit het dashboard ("Stuur test"); bewust een eigen tabel, zodat ze
+ *   nooit meetellen in de cijfers, de afkoelperiode per nummer of de koppeling van klantberichten
  * - settings: instelbaar via dashboard
  */
 const { Pool } = require("pg");
@@ -116,6 +118,26 @@ async function init() {
     );
     CREATE INDEX IF NOT EXISTS outbound_replies_phone ON outbound_replies (phone, created_at);
     CREATE INDEX IF NOT EXISTS outbound_replies_wa_id ON outbound_replies (wa_message_id);
+    -- Testberichten ("Stuur test"). Alleen het gemaskeerde nummer; link_code = korte link voor v1
+    -- (9 tekens, echte herinneringen hebben er 7: nooit dezelfde code).
+    CREATE TABLE IF NOT EXISTS test_messages (
+      id SERIAL PRIMARY KEY,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      sent_by TEXT,
+      phone_masked TEXT,
+      first_name TEXT,
+      template TEXT,
+      product TEXT,
+      discount_code TEXT,
+      link_code TEXT UNIQUE,
+      link_url TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      wa_message_id TEXT,
+      error TEXT,
+      clicks INT NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS test_messages_created ON test_messages (created_at);
+    CREATE INDEX IF NOT EXISTS test_messages_wa_id ON test_messages (wa_message_id);
   `);
   const r = await pool.query(`SELECT 1 FROM settings WHERE key='config'`);
   if (!r.rowCount) {
@@ -237,6 +259,10 @@ async function markFailedByWaId(waMessageId, error) {
   await pool.query(`UPDATE outbound_replies SET status='failed', error=$2 WHERE wa_message_id=$1`, [
     waMessageId, String(error).slice(0, 500),
   ]);
+  // Testbericht: alleen de status in het dashboard bijwerken (telt verder nergens mee).
+  await pool.query(`UPDATE test_messages SET status='failed', error=$2 WHERE wa_message_id=$1`, [
+    waMessageId, String(error).slice(0, 500),
+  ]);
 }
 
 // ---------- v3 (productfoto): terugval zonder foto ----------
@@ -317,11 +343,14 @@ async function getOrCreateLink(checkoutId, reminder, url) {
 
 async function resolveLink(code) {
   const r = await pool.query(`SELECT url FROM links WHERE code=$1`, [code]);
-  return r.rows[0]?.url || null;
+  if (r.rows[0]?.url) return r.rows[0].url;
+  // Korte link van een testbericht (v1): naar de productpagina.
+  const t = await pool.query(`SELECT link_url FROM test_messages WHERE link_code=$1`, [code]);
+  return t.rows[0]?.link_url || null;
 }
 
 async function registerClick(code) {
-  await pool.query(
+  const r = await pool.query(
     `UPDATE links
         SET clicks = clicks + 1,
             first_click_at = COALESCE(first_click_at, now()),
@@ -329,6 +358,8 @@ async function registerClick(code) {
       WHERE code=$1`,
     [code]
   );
+  // Klik op een testlink: alleen bij de test zelf, niet in de cijfers.
+  if (!r.rowCount) await pool.query(`UPDATE test_messages SET clicks = clicks + 1 WHERE link_code=$1`, [code]);
 }
 
 // ---------- Afmeldingen ----------
@@ -472,6 +503,66 @@ async function getInbox(expand = []) {
   return { inbound: inbound.rows, replies: replies.rows, optedOut: opt.rows.map((x) => x.phone), unread: unread.rows[0]?.n || 0, counts };
 }
 
+// ---------- Testberichten ("Stuur test") ----------
+
+const TEST_LOCK_KEY = 4815162343;
+const TEST_CODE_LEN = 9;
+
+// Hoeveel tests in het laatste uur, en wanneer er weer één bij mag.
+async function testUsageWith(q) {
+  const r = await q.query(
+    `SELECT COUNT(*)::int AS n, MIN(created_at) AS first FROM test_messages WHERE created_at > now() - interval '1 hour'`
+  );
+  const first = r.rows[0]?.first;
+  return { used: r.rows[0]?.n || 0, resetAt: first ? new Date(new Date(first).getTime() + 3600000).toISOString() : null };
+}
+const testUsage = () => testUsageWith(pool);
+
+/**
+ * Test vastleggen vóór het versturen, alleen als er dit uur nog ruimte is (limit per uur). Tellen en
+ * vastleggen in één transactie met een slot, zodat twee klikken (of twee kopieën van de app) samen
+ * nooit over de limiet gaan. Geeft { id, linkCode, used } of { limited: true, used, resetAt }.
+ */
+async function claimTestSend(m, limit) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`SELECT pg_advisory_xact_lock($1)`, [TEST_LOCK_KEY]);
+    const usage = await testUsageWith(client);
+    if (usage.used >= limit) {
+      await client.query("ROLLBACK");
+      return { limited: true, ...usage };
+    }
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = makeCode(TEST_CODE_LEN);
+      const r = await client.query(
+        `INSERT INTO test_messages (sent_by, phone_masked, first_name, template, product, discount_code, link_code, link_url)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+         ON CONFLICT (link_code) DO NOTHING
+         RETURNING id`,
+        [m.sentBy, m.phoneMasked, m.firstName, m.template, m.product, m.discountCode, code, m.linkUrl]
+      );
+      if (r.rowCount) {
+        await client.query("COMMIT");
+        return { id: r.rows[0].id, linkCode: code, used: usage.used + 1 };
+      }
+    }
+    throw new Error("Kon geen unieke testlink maken na 5 pogingen");
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function finishTestSend(id, { status, waMessageId = null, error = null, template = null }) {
+  await pool.query(
+    `UPDATE test_messages SET status=$2, wa_message_id=$3, error=$4, template=COALESCE($5, template) WHERE id=$1`,
+    [id, status, waMessageId, error ? String(error).slice(0, 500) : null, template]
+  );
+}
+
 // ---------- Dashboard ----------
 
 async function getStats() {
@@ -504,6 +595,11 @@ async function getStats() {
     GROUP BY reminder
   `);
   const optOuts = await pool.query(`SELECT COUNT(*)::int AS n FROM opt_outs`);
+  // Testberichten apart: in "Laatste berichten" met het label TEST, verder nergens meegeteld.
+  const recentTests = await pool.query(`
+    SELECT created_at AS sent_at, phone_masked, first_name, template, product, discount_code, status, error, clicks
+    FROM test_messages ORDER BY created_at DESC LIMIT 10
+  `);
   const recent = await pool.query(`
     SELECT s.checkout_name, s.reminder, s.phone_masked, s.first_name, s.amount::float,
            s.product, s.lang, s.country, s.sent_at, s.status, s.error, s.discount_code, s.recovered_at,
@@ -518,6 +614,7 @@ async function getStats() {
     clicks: clicks.rows,
     optOuts: optOuts.rows[0]?.n || 0,
     recent: recent.rows,
+    recentTests: recentTests.rows,
   };
 }
 
@@ -553,5 +650,8 @@ module.exports = {
   markInboundReplied,
   markInboundRead,
   getInbox,
+  testUsage,
+  claimTestSend,
+  finishTestSend,
   getStats,
 };
