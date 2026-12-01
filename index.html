@@ -420,6 +420,9 @@ const TSEL={phone:null,tpl:"auto",product:null,disc:true}; // keuzes (blijven st
 let TBUSY=false;
 const TPL_DESC={v5:"foto + korte tekst",v3:"foto + productnaam",v2:"korte tekst, zonder foto",v1:"oude tekst, link via go.drivemax.nl"};
 
+// Korte naam (zoals in het bericht); dubbele korte namen met de volledige titel erachter.
+const productLabel=(p,all)=>all.filter(x=>x.name===p.name).length>1&&p.title!==p.name?`${p.name} · ${p.title.slice(0,48)}`:p.name;
+
 async function loadTest(){
   try{
     const r=await fetch("/api/test/options");const d=await r.json();
@@ -455,7 +458,7 @@ function renderTest(){
     </div>
     <div class="t-field">
       <label>Product</label><small>actieve producten met hoofdfoto</small>
-      ${o.products.length?`<div class="t-prod">${prod?`<img src="${esc(prod.thumb)}" alt="">`:""}<select id="tProduct">${o.products.map(p=>`<option value="${esc(p.id)}" ${p.id===TSEL.product?"selected":""}>${esc(p.name)}</option>`).join("")}</select></div>`
+      ${o.products.length?`<div class="t-prod">${prod?`<img src="${esc(prod.thumb)}" alt="">`:""}<select id="tProduct">${o.products.map(p=>`<option value="${esc(p.id)}" ${p.id===TSEL.product?"selected":""}>${esc(productLabel(p,o.products))}</option>`).join("")}</select></div>`
         :`<div class="t-msg bad">${esc(o.productsError||"Geen actieve producten met foto gevonden.")}</div>`}
     </div>
     <div class="t-field">
