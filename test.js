@@ -87,6 +87,7 @@ function memDb(settings) {
       st.tests.push(t);
       return { id: t.id, linkCode: t.linkCode, used: usage.used + 1 };
     },
+    async isTestMessage(wa) { return st.tests.some((t) => t.waMessageId === wa); },
     async finishTestSend(id, { status, waMessageId = null, error = null, template = null }) {
       const t = st.tests.find((x) => x.id === id);
       Object.assign(t, { status, waMessageId, error }, template ? { template } : {});
@@ -113,6 +114,8 @@ function memDb(settings) {
     async saveInbound(m) {
       if (st.failSaveInbound) throw new Error("database weg");
       if (st.inbound.some((x) => x.wa_message_id === m.waMessageId)) return { isNew: false };
+      // Antwoord op een testbericht: "TEST", nooit een echte winkelwagen (zoals db.js).
+      const testRow = m.contextId ? st.tests.find((t) => t.waMessageId === m.contextId) : null;
       let link = m.contextId ? st.rows.find((r) => r.wa === m.contextId) : null;
       if (!link) {
         link = st.rows
@@ -122,7 +125,8 @@ function memDb(settings) {
       const row = {
         id: st.inbound.length + 1, wa_message_id: m.waMessageId, phone: m.phone, phone_masked: m.phoneMasked,
         profile_name: m.profileName, type: m.type, text: m.text, is_opt_out: m.isOptOut, received_at: m.receivedAt,
-        read_at: m.readAt, replied_at: null, checkout_name: link?.checkoutName || null, product: link?.product || null,
+        read_at: m.readAt, replied_at: null, checkout_name: testRow ? "TEST" : link?.checkoutName || null,
+        product: testRow ? testRow.product : link?.product || null,
       };
       st.inbound.push(row);
       return { isNew: true, id: row.id, checkoutName: row.checkout_name, product: row.product };
@@ -2284,8 +2288,10 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       assert.equal(r.version, "v2");
       assert.match(r.note, /drivemax_winkelwagen_korting_v5 werd geweigerd \(131053: foto\/media niet te laden\); daarom zonder foto/);
       assert.deepEqual(world.attempts, ["drivemax_winkelwagen_korting_v5", "drivemax_winkelwagen_korting_v2"]);
-      assert.equal(db.st.tests.length, 1); // één klik = één test voor de limiet
-      assert.equal(db.st.tests[0].template, "drivemax_winkelwagen_korting_v2");
+      // Elke poging bij Meta is een eigen test (limiet): v5 mislukt, v2 verstuurd.
+      assert.deepEqual(db.st.tests.map((t) => [t.template, t.status]), [["drivemax_winkelwagen_korting_v5", "failed"], ["drivemax_winkelwagen_korting_v2", "sent"]]);
+      assert.equal(db.st.tests[0].error, "131053: Media upload error");
+      assert.equal(r.used, 2);
 
       world.attempts = [];
       const r2 = await send({ template: "v5" });
@@ -2293,6 +2299,35 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       assert.equal(r2.error, "Meta weigerde het bericht: 131053: foto/media niet te laden");
       assert.deepEqual(world.attempts, ["drivemax_winkelwagen_korting_v5"]);
       assert.equal(db.st.tests.at(-1).status, "failed");
+    });
+  });
+
+  test("test (niet goedgekeurd): foto geweigerd en de terugval is v1 die niet is goedgekeurd → geen tweede bericht", async () => {
+    await withWaba(async () => {
+      const db = setup({ drivemax_winkelwagen_korting_v5: "APPROVED", drivemax_winkelwagen_korting: "PENDING" });
+      world.metaErrorFor = { drivemax_winkelwagen_korting_v5: { code: 131053, message: "Media upload error" } };
+      const r = await send();
+      assert.equal(r.status, 502);
+      assert.equal(r.ok, false);
+      assert.equal(r.templateStatus, "PENDING");
+      assert.match(r.error, /^Meta weigerde drivemax_winkelwagen_korting_v5 \(131053: foto\/media niet te laden\)\. Een klant krijgt dan v1 zonder foto, maar die is in beoordeling bij Meta: er ging niets uit\.$/);
+      assert.deepEqual(world.attempts, ["drivemax_winkelwagen_korting_v5"]);
+      assert.deepEqual(db.st.tests.map((t) => t.status), ["failed"]);
+    });
+  });
+
+  test("test (limiet): foto geweigerd bij de 10e test → geen poging zonder foto meer (limiet)", async () => {
+    await withWaba(async () => {
+      const db = setup(ALL);
+      for (let i = 0; i < 9; i++) assert.equal((await send({ template: "v3" })).status, 200);
+      world.metaErrorFor = { drivemax_winkelwagen_korting_v5: { code: 131053, message: "Media upload error" } };
+      world.attempts = [];
+      const r = await send();
+      assert.equal(r.status, 429);
+      assert.equal(r.limited, true);
+      assert.match(r.error, /^Meta weigerde drivemax_winkelwagen_korting_v5 \(131053: foto\/media niet te laden\)\. De poging zonder foto is niet gedaan: Limiet bereikt/);
+      assert.deepEqual(world.attempts, ["drivemax_winkelwagen_korting_v5"]);
+      assert.equal(db.st.tests.length, 10);
     });
   });
 
@@ -2369,6 +2404,30 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       assert.equal(db.st.rows[0].status, "sent");
       assert.equal(db.st.rows.length, 1);
       assert.equal(db.st.optOuts.size, 0);
+      // Meta meldt later 131050 bij een testbericht: ook dan geen afmelding (wel bij een echte herinnering).
+      const r4 = await send();
+      await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: r4.id, status: "failed", recipient_id: TEST_PHONE, errors: [{ code: 131050 }] }] } }] }] });
+      assert.equal(db.st.tests.at(-1).status, "failed");
+      assert.equal(db.st.optOuts.size, 0);
+      await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: db.st.rows[0].wa, status: "failed", recipient_id: TEST_PHONE, errors: [{ code: 131050 }] }] } }] }] });
+      assert.equal(db.st.optOuts.get(TEST_PHONE), "whatsapp-instelling");
+    });
+  });
+
+  test("test (geen statistiek): antwoord op een testbericht wordt als TEST gekoppeld, niet aan een echte winkelwagen", async () => {
+    await withWaba(async () => {
+      const db = setup(ALL, { enabled: true, testMode: true });
+      checkout({ phone: "06 12345678", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
+      await R.runRecovery(); // echte herinnering naar hetzelfde nummer
+      assert.equal(db.st.rows.length, 1);
+      const r = await send({ productId: "gid://shopify/Product/1" });
+      const msg = (id, text, context) => ({ entry: [{ changes: [{ value: { messages: [{ from: TEST_PHONE, id, timestamp: String(Math.floor(Date.now() / 1000)), type: "text", text: { body: text }, ...(context ? { context: { id: context } } : {}) }] } }] }] });
+      await R.handleWebhook(msg("wamid.IN1", "Ziet er goed uit", r.id));
+      assert.equal(db.st.inbound[0].checkout_name, "TEST");
+      assert.equal(db.st.inbound[0].product, "DiagMax");
+      // Antwoord op de echte herinnering blijft gewoon aan die winkelwagen gekoppeld.
+      await R.handleWebhook(msg("wamid.IN2", "Vraagje", db.st.rows[0].wa));
+      assert.equal(db.st.inbound[1].checkout_name, db.st.rows[0].checkoutName);
     });
   });
 

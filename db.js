@@ -383,11 +383,17 @@ async function addOptOut(phone, phoneMasked, source) {
  * Bericht van een klant opslaan. Dubbel binnengekomen (zelfde wa_message_id) = niets doen.
  * Koppelt aan de herinnering waar de klant op antwoordde (context.id), anders aan de laatste
  * herinnering naar dit nummer vóór het bericht (1 minuut speling voor klokverschil met Meta).
+ * Antwoord op een testbericht ("Stuur test"): gekoppeld als "TEST", nooit aan een echte winkelwagen.
  * Geeft { isNew, checkoutName, product }.
  */
 async function saveInbound(m) {
   const r = await pool.query(
-    `WITH link AS (
+    `WITH test AS (
+       SELECT 'TEST'::text AS checkout_name, product FROM test_messages
+        WHERE $9::text IS NOT NULL AND wa_message_id = $9::text
+        LIMIT 1
+     ),
+     link AS (
        SELECT checkout_name, product FROM sent_messages
         WHERE ($9::text IS NOT NULL AND wa_message_id = $9::text)
            OR (phone_hash = $4::text AND status IN ${MAYBE_DELIVERED} AND sent_at <= $8::timestamptz + interval '1 minute')
@@ -397,7 +403,8 @@ async function saveInbound(m) {
      INSERT INTO inbound_messages
        (wa_message_id, phone, phone_masked, profile_name, type, text, is_opt_out, received_at, read_at, checkout_name, product)
      SELECT $1::text, $2::text, $3::text, $5::text, $6::text, $7::text, $10::boolean, $8::timestamptz, $11::timestamptz,
-            (SELECT checkout_name FROM link), (SELECT product FROM link)
+            COALESCE((SELECT checkout_name FROM test), (SELECT checkout_name FROM link)),
+            CASE WHEN EXISTS (SELECT 1 FROM test) THEN (SELECT product FROM test) ELSE (SELECT product FROM link) END
      ON CONFLICT (wa_message_id) DO NOTHING
      RETURNING id, checkout_name, product`,
     [m.waMessageId, m.phone, m.phoneMasked, m.phoneHash, m.profileName || null, m.type || null, m.text || "",
@@ -556,6 +563,12 @@ async function claimTestSend(m, limit) {
   }
 }
 
+// Is dit bericht-id van een testbericht? (webhook: een test zet niemand op de afmeldlijst)
+async function isTestMessage(waMessageId) {
+  const r = await pool.query(`SELECT 1 FROM test_messages WHERE wa_message_id=$1 LIMIT 1`, [waMessageId]);
+  return r.rowCount > 0;
+}
+
 async function finishTestSend(id, { status, waMessageId = null, error = null, template = null }) {
   await pool.query(
     `UPDATE test_messages SET status=$2, wa_message_id=$3, error=$4, template=COALESCE($5, template) WHERE id=$1`,
@@ -653,5 +666,6 @@ module.exports = {
   testUsage,
   claimTestSend,
   finishTestSend,
+  isTestMessage,
   getStats,
 };

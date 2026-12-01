@@ -958,7 +958,8 @@ async function handleWebhook(body) {
         // namen, nummers of links bevatten). De code blijft vooraan, voor de v3-herkansing.
         if (st.id) await db.markFailedByWaId(st.id, statusErrorText(err.code));
         const to = String(st.recipient_id || "").replace(/\D/g, "");
-        if (Number(err.code) === META_MARKETING_STOPPED && to) {
+        // Een testbericht ("Stuur test") zet niemand op de afmeldlijst, net als bij het versturen van een test.
+        if (Number(err.code) === META_MARKETING_STOPPED && to && !(st.id && (await db.isTestMessage(st.id)))) {
           await db.addOptOut(to, maskPhone(to), "whatsapp-instelling");
           optOuts++;
         }
@@ -1584,30 +1585,48 @@ async function doTestSend({ phone, kind, pid, withDiscount, sentBy }) {
   // v1 heeft een korte link (go.drivemax.nl/r/...): die wijst naar hetzelfde adres, met utm_medium=test.
   const linkUrl = `${c.shopLinkBase}/${shopLinkSuffix(targetUrl, 1, TEST_MEDIUM)}`;
 
-  // Eerst vastleggen (met de limiet van 10 per uur), dan versturen.
-  const claim = await db.claimTestSend({
-    sentBy: sentBy || null, phoneMasked: maskPhone(to), firstName: msg.firstName, template: msg.template,
+  // Eerst vastleggen (met de limiet van 10 per uur), dan versturen. Elke poging bij Meta is één test.
+  const claimFor = (m) => db.claimTestSend({
+    sentBy: sentBy || null, phoneMasked: maskPhone(to), firstName: m.firstName, template: m.template,
     product: product.name, discountCode: discount ? discount.code : null, linkUrl,
   }, TEST_LIMIT_PER_HOUR);
-  if (claim.limited) {
-    const at = claim.resetAt ? new Date(claim.resetAt).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Amsterdam" }) : null;
-    return { status: 429, limited: true, used: claim.used, max: TEST_LIMIT_PER_HOUR,
-      error: `Limiet bereikt: hooguit ${TEST_LIMIT_PER_HOUR} tests per uur${at ? `. Weer mogelijk vanaf ${at}` : ""}.` };
-  }
+  const limitText = (cl) => {
+    const at = cl.resetAt ? new Date(cl.resetAt).toLocaleTimeString("nl-NL", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Amsterdam" }) : null;
+    return `Limiet bereikt: hooguit ${TEST_LIMIT_PER_HOUR} tests per uur${at ? `. Weer mogelijk vanaf ${at}` : ""}.`;
+  };
+  let claim = await claimFor(msg);
+  if (claim.limited) return { status: 429, limited: true, used: claim.used, max: TEST_LIMIT_PER_HOUR, error: limitText(claim) };
 
   const opts = { linkCode: claim.linkCode, targetUrl, reminder: 1, optOutButton: s.optOutButton !== false, medium: TEST_MEDIUM };
   let note = null;
   let { res, buttonParam } = await sendReminder(to, msg, TEST_LANG, opts);
   const metaErr = () => cleanMetaError(res.error, buttonParam, msg.firstName, nameFallback);
   // Automatisch: precies als een echte herinnering. Weigert Meta de foto/het fototemplate zeker, dan
-  // meteen hetzelfde bericht zonder foto (v2, anders v1).
+  // meteen hetzelfde bericht zonder foto (v2, anders v1). Die tweede poging telt als eigen test (limiet), en
+  // gaat alleen als Meta dat template goedkeurde.
   if (kind === "auto" && msg.kind === "v3" && !res.ok && !res.unclear && V3_FALLBACK_CODES.has(Number(res.error.code))) {
     const first = msg.template;
-    note = `${first} werd geweigerd (${sendErrorText(res.error.code, metaErr())}); daarom zonder foto verstuurd, net als bij een klant.`;
+    const firstText = sendErrorText(res.error.code, metaErr());
+    await db.finishTestSend(claim.id, { status: "failed", error: metaErr(), template: first });
     console.error(`  ! TEST ${first} geweigerd (${metaErr()}); zelfde bericht zonder foto`);
     if (TEMPLATE_GONE_CODES.has(Number(res.error.code))) markTemplateUnusable(first, TEST_LANG);
-    msg = buildMessage(choice.fallbackKind, ctx);
-    ({ res, buttonParam } = await sendReminder(to, msg, TEST_LANG, opts));
+    const fallback = buildMessage(choice.fallbackKind, ctx);
+    const fbVersion = fallback.kind;
+    const stop = (status, error, extra = {}) => ({ status, ok: false, template: first, version: "?", used: claim.used, max: TEST_LIMIT_PER_HOUR, error, ...extra });
+    if (fallback.kind === "v1") {
+      const st = await templateStatus(fallback.template, TEST_LANG);
+      if (st !== "APPROVED") {
+        return stop(502, `Meta weigerde ${first} (${firstText}). Een klant krijgt dan ${fbVersion} zonder foto, maar die is ${templateLabel(st)} bij Meta: er ging niets uit.`, { templateStatus: st });
+      }
+    }
+    const claim2 = await claimFor(fallback);
+    if (claim2.limited) {
+      return stop(429, `Meta weigerde ${first} (${firstText}). De poging zonder foto is niet gedaan: ${limitText(claim2)}`, { limited: true });
+    }
+    claim = claim2;
+    msg = fallback;
+    note = `${first} werd geweigerd (${firstText}); daarom zonder foto verstuurd, net als bij een klant (telt als tweede test).`;
+    ({ res, buttonParam } = await sendReminder(to, msg, TEST_LANG, { ...opts, linkCode: claim.linkCode }));
   } else if (!res.ok && !res.unclear && TEMPLATE_GONE_CODES.has(Number(res.error.code))) {
     markTemplateUnusable(msg.template, TEST_LANG);
   }
