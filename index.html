@@ -208,6 +208,7 @@ function renderAlerts(d){
   if(d.config.missing.length)a.push(`Nog niet ingesteld in Railway: <b>${d.config.missing.map(esc).join(", ")}</b>. Er gaat niets de deur uit.`);
   if(!d.config.webhookSecret)a.push("META_APP_SECRET ontbreekt: afmeldingen via de knop komen niet binnen.");
   if(d.lastRun?.error)a.push(`Laatste run gaf een fout: ${esc(d.lastRun.error)}`);
+  if(d.config.alleenViaHq)a.push("Dit dashboard is alleen-lezen: wijzigen kan alleen via Drivemax HQ (APPS › WhatsApp). Weer hier wijzigen: ALLEEN_VIA_HQ weghalen in Railway.");
   if(S.discount.code&&d.discount&&!d.discount.ok)a.push(`Kortingscode <b>${esc(S.discount.code)}</b> werkt nu niet (${esc(d.discount.reason)}). ${S.discount.whenInactive==="skip"?"Er gaan dus <b>geen</b> berichten uit.":"Berichten gaan <b>zonder</b> korting."}`);
   $("alerts").innerHTML=a.map(x=>`<div class="warn">${x}</div>`).join("")||(S.enabled?"":`<div class="warn">Versturen staat <b>uit</b>. Zet de hoofdschakelaar aan (eerst in testmodus met je eigen nummer).</div>`);
 }

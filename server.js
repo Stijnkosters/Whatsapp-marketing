@@ -6,6 +6,9 @@
  *   berichten, en berichten van klanten → opslaan + mail-seintje)
  * - API: /api/overview, /api/settings, /api/run, /api/messages (Berichten: lezen, gelezen, antwoorden),
  *   /api/test (knop "Stuur test": een herinnering naar een testnummer, hooguit 10 per uur)
+ * - Drivemax HQ: /hq/api/* = dezelfde API-handlers (vaste lijst, HQ_ROUTES) met het gedeelde geheim
+ *   HQ_SLEUTEL in de header X-HQ-Sleutel, zodat HQ dit dashboard als eigen pagina kan tonen (APPS › WhatsApp).
+ *   ALLEEN_VIA_HQ=1 maakt het eigen dashboard alleen-lezen (wijzigen alleen nog via HQ).
  * - Cron: elke 5 min een run (bericht gaat dus 15–20 min na verlaten de deur uit)
  */
 const express = require("express");
@@ -21,6 +24,7 @@ const {
 const { sameOriginRequest } = require("./guard");
 const { groupConversations, scrubLog } = require("./inbox");
 const { mailStatus, sendTestMail } = require("./notify");
+const { maakHqPoort } = require("./hq-koppeling");
 
 const app = express();
 app.set("trust proxy", true);
@@ -74,9 +78,48 @@ app.post("/webhook", async (req, res) => {
   res.sendStatus(status);
 });
 
-// ---------- Basic Auth (de rest van de app achter wachtwoord) ----------
+// ---------- API-regels (voor /api en /hq/api) ----------
 const USER = process.env.ADMIN_USER || "stijn";
 const PASS = process.env.ADMIN_PASSWORD;
+// Alle API-routes staan op deze router; hij hangt onder /api (Basic Auth) en onder /hq/api (HQ-sleutel).
+const api = express.Router();
+
+// Wijzigingen alleen als JSON vanaf het dashboard zelf. Een andere website kan in de browser
+// geen JSON-verzoek naar ons sturen zonder toestemming (CORS), en een gewoon formulier wel:
+// dat weigeren we hier.
+function apiRegels(req, res, next) {
+  // Klantgegevens (berichten, nummers) niet in een browsercache laten staan.
+  res.set("Cache-Control", "no-store");
+  if (req.method !== "GET" && !req.is("application/json")) return res.status(415).json({ error: "Alleen JSON" });
+  next();
+}
+const alleenViaHq = () => process.env.ALLEEN_VIA_HQ === "1";
+
+// ---------- Drivemax HQ (server naar server, eigen geheim; vóór Basic Auth) ----------
+// Alleen deze routes; /api/diag (Meta-diagnose) blijft alleen in de app zelf.
+const HQ_ROUTES = new Set([
+  "GET /overview",
+  "GET /messages",
+  "POST /settings",
+  "POST /run",
+  "POST /messages/read",
+  "POST /messages/reply",
+  "POST /notify/test",
+]);
+const hqPoort = maakHqPoort({ sleutel: process.env.HQ_SLEUTEL, adminPassword: PASS });
+app.use(
+  "/hq/api",
+  hqPoort,
+  (req, res, next) => {
+    if (!HQ_ROUTES.has(`${req.method} ${req.path}`)) return res.status(404).json({ error: "niet gevonden" });
+    req.adminUser = `${USER} (HQ)`; // zo is in de database te zien dat een antwoord via HQ ging
+    next();
+  },
+  apiRegels,
+  api
+);
+
+// ---------- Basic Auth (de rest van de app achter wachtwoord) ----------
 const sameText = (a, b) => {
   const x = crypto.createHash("sha256").update(String(a)).digest();
   const y = crypto.createHash("sha256").update(String(b)).digest();
@@ -107,15 +150,18 @@ app.use((req, res, next) => {
   res.status(401).send("Login vereist");
 });
 
-// Wijzigingen alleen als JSON vanaf het dashboard zelf. Een andere website kan in de browser
-// geen JSON-verzoek naar ons sturen zonder toestemming (CORS), en een gewoon formulier wel:
-// dat weigeren we hier.
-app.use("/api", (req, res, next) => {
-  // Klantgegevens (berichten, nummers) niet in een browsercache laten staan.
-  res.set("Cache-Control", "no-store");
-  if (req.method !== "GET" && !req.is("application/json")) return res.status(415).json({ error: "Alleen JSON" });
-  next();
-});
+app.use(
+  "/api",
+  apiRegels,
+  // ALLEEN_VIA_HQ=1: het eigen dashboard kan alleen nog lezen; wijzigen via Drivemax HQ (APPS › WhatsApp).
+  (req, res, next) => {
+    if (alleenViaHq() && req.method !== "GET" && req.method !== "HEAD") {
+      return res.status(403).json({ error: "Wijzigen kan alleen via Drivemax HQ (APPS › WhatsApp). Haal ALLEEN_VIA_HQ weg in Railway om hier weer te wijzigen." });
+    }
+    next();
+  },
+  api
+);
 
 // Dashboard (index.html staat in de root van de repo). Niet in een frame van een andere site te laden.
 app.get("/", (req, res) => {
@@ -129,7 +175,7 @@ app.get("/", (req, res) => {
 
 // Alleen-lezen diagnose (achter de login): wat Meta zegt over het nummer, het WhatsApp-account en
 // de koppeling met deze app. Gebruikt het eigen token in Railway; het token zelf komt nergens in het antwoord.
-app.get("/api/diag", async (req, res) => {
+api.get("/diag", async (req, res) => {
   const token = process.env.META_TOKEN;
   const phone = process.env.META_PHONE_ID;
   const waba = process.env.META_WABA_ID;
@@ -167,7 +213,7 @@ app.get("/api/diag", async (req, res) => {
   res.json(out);
 });
 
-app.get("/api/overview", async (req, res) => {
+api.get("/overview", async (req, res) => {
   try {
     const [settings, stats] = await Promise.all([db.getSettings(), db.getStats()]);
     const missing = missingConfig();
@@ -179,7 +225,7 @@ app.get("/api/overview", async (req, res) => {
     ]);
     res.json({
       settings, stats, recovered, discount,
-      config: { missing, webhookSecret: !!process.env.META_APP_SECRET, verifyToken: !!process.env.META_VERIFY_TOKEN, mail: mailStatus() },
+      config: { missing, webhookSecret: !!process.env.META_APP_SECRET, verifyToken: !!process.env.META_VERIFY_TOKEN, mail: mailStatus(), alleenViaHq: alleenViaHq(), hqKoppeling: hqPoort.actief },
       allowedCountries: allowedCountries(),
       lastRun: getLastRun(),
       now: new Date().toISOString(),
@@ -189,7 +235,7 @@ app.get("/api/overview", async (req, res) => {
   }
 });
 
-app.post("/api/settings", async (req, res) => {
+api.post("/settings", async (req, res) => {
   try {
     const prev = await db.getSettings();
     const s = sanitizeSettings(req.body, prev, normalizePhone);
@@ -208,7 +254,7 @@ const phoneParam = (v) => {
 };
 
 // Gesprekken (nieuwste eerst), met per gesprek of er nog binnen 24 uur geantwoord mag worden.
-app.get("/api/messages", async (req, res) => {
+api.get("/messages", async (req, res) => {
   try {
     // ?expand=nummer1,nummer2: van die gesprekken ook de oudere berichten (knop "Toon oudere berichten").
     const expand = String(req.query.expand || "").split(",").map(phoneParam).filter(Boolean).slice(0, 10);
@@ -226,7 +272,7 @@ app.get("/api/messages", async (req, res) => {
 });
 
 // Berichten van één nummer op gelezen, tot en met het laatste bericht dat in beeld was (upToId).
-app.post("/api/messages/read", async (req, res) => {
+api.post("/messages/read", async (req, res) => {
   const phone = phoneParam(req.body?.phone);
   const upToId = Number(req.body?.upToId);
   if (!phone) return res.status(400).json({ error: "Ongeldig nummer" });
@@ -241,7 +287,7 @@ app.post("/api/messages/read", async (req, res) => {
 });
 
 // Antwoord sturen (alleen binnen 24 uur na het laatste klantbericht; de server controleert dat zelf).
-app.post("/api/messages/reply", async (req, res) => {
+api.post("/messages/reply", async (req, res) => {
   try {
     const r = await replyToCustomer({
       phone: req.body?.phone, text: req.body?.text, clientId: req.body?.clientId, sentBy: req.adminUser,
@@ -256,7 +302,7 @@ app.post("/api/messages/reply", async (req, res) => {
 });
 
 // Testmail om het mail-seintje te controleren (gaat naar NOTIFY_EMAIL).
-app.post("/api/notify/test", async (req, res) => {
+api.post("/notify/test", async (req, res) => {
   const r = await sendTestMail();
   res.status(r.sent ? 200 : 400).json(r);
 });
@@ -289,7 +335,7 @@ app.post("/api/test/send", async (req, res) => {
 });
 
 // ?dry=1 → proefrun: laat zien wat er verstuurd zou worden, verstuurt niets.
-app.post("/api/run", async (req, res) => {
+api.post("/run", async (req, res) => {
   try {
     const result = await runRecovery({ dryRun: req.query.dry === "1" });
     res.json(result);
@@ -299,9 +345,10 @@ app.post("/api/run", async (req, res) => {
 });
 
 // ---------- Start ----------
+// Alleen bij `node server.js` (Railway). De tests laden dit bestand als module en starten niets.
 
 const PORT = process.env.PORT || 3000;
-(async () => {
+async function start() {
   try {
     await db.init();
   } catch (e) {
@@ -325,7 +372,9 @@ const PORT = process.env.PORT || 3000;
     .catch((e) => console.error("Nummer registreren mislukt:", scrub(e.message)))
     .then(() => ensureTemplates())
     .catch((e) => console.error("Templates indienen mislukt:", scrub(e.message)));
-})();
+}
+if (require.main === module) start();
+module.exports = { app, HQ_ROUTES };
 
 // Meta stuurt webhooks (afmeldingen, mislukte berichten) van een WhatsApp-account alleen naar
 // apps die op dat account geabonneerd zijn. Dat doet de app hier zelf met zijn eigen token,

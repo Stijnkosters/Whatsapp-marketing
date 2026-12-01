@@ -203,6 +203,8 @@ Variables in Railway:
 | `PUBLIC_URL` | Claude | `https://go.drivemax.nl` |
 | `ADMIN_USER` | Claude | `stijn` |
 | `ADMIN_PASSWORD` | Stijn | sterk wachtwoord voor het dashboard |
+| `HQ_SLEUTEL` | Stijn | alleen voor APPS › WhatsApp in Drivemax HQ: geheim van minstens 32 tekens (`openssl rand -base64 48`), exact dezelfde waarde als `WHATSAPP_HQ_SLEUTEL` in HQ. Zonder (of korter) is `/hq/api/*` dicht en werkt de rest gewoon |
+| `ALLEEN_VIA_HQ` | optioneel | `1` = dit dashboard wordt alleen-lezen; wijzigen kan dan alleen via Drivemax HQ. Pas zetten als APPS › WhatsApp in HQ werkt; weghalen = hier weer wijzigen |
 | `SMTP_HOST` | Claude | `smtp.gmail.com` (mail-seintje, zie stap 7) |
 | `SMTP_PORT` | Claude | `465` |
 | `SMTP_USER` | Claude | `info@drivemax.nl` |
