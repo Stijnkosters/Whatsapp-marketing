@@ -2,10 +2,21 @@
  * Eenmalige Meta-instellingen bij het opstarten (idempotent, veilig om te herhalen):
  * 1) het WhatsApp-nummer (META_PHONE_ID) registreren voor de Cloud API, als META_REGISTER_PIN gezet is
  *    en het nummer nog niet verbonden is;
- * 2) de twee winkelwagen-templates aanmaken op het WhatsApp-account (META_WABA_ID) als ze daar nog
- *    niet bestaan. Bestaande templates worden nooit gewijzigd of verwijderd.
+ * 2) de winkelwagen-templates (v1, v2, v3) aanmaken op het WhatsApp-account (META_WABA_ID) als ze daar
+ *    nog niet bestaan. Bestaande templates worden nooit gewijzigd of verwijderd. Voor v3 (foto bovenaan)
+ *    wordt eerst een voorbeeldfoto geüpload (Resumable Upload API op de Meta-app).
  * Het token (META_TOKEN) blijft in Railway; er komt geen token of pincode in de log.
  */
+
+// v3: voettekst (Stijn 1 dec: zonder WebwinkelKeur) en de voorbeeldfoto voor Meta (hoofdfoto PlugWave,
+// 800 px breed en altijd jpg via de Shopify-CDN).
+const V3_FOOTER = "drivemax.nl · Gratis verzending · 30 dagen bedenktijd";
+const V3_EXAMPLE_IMAGE =
+  "https://cdn.shopify.com/s/files/1/0942/5787/3235/files/plugwave-galerij-01-hoofdfoto.jpg?v=1794320861&width=800&format=pjpg";
+// Meta-app "Drivemax Recovery" (waar META_TOKEN bij hoort); nodig om de voorbeeldfoto te uploaden.
+// Geen geheim. Overschrijfbaar met META_APP_ID.
+const DEFAULT_META_APP_ID = "1882528539746162";
+const MAX_EXAMPLE_BYTES = 5 * 1024 * 1024; // WhatsApp: foto hooguit 5 MB
 
 const TEMPLATES = [
   {
@@ -99,6 +110,64 @@ const TEMPLATES = [
       },
     ],
   },
+  // v3 (1 dec, ontwerp goedgekeurd door Stijn): productfoto bovenaan, korte productnaam in de tekst.
+  // De app gebruikt v3 pas als Meta hem heeft goedgekeurd én er een geschikte productfoto is; anders v2/v1.
+  // exampleImageUrl is geen Meta-veld: ensureTemplates uploadt die foto als voorbeeld (header_handle)
+  // en haalt het veld weg voordat de template naar Meta gaat.
+  {
+    name: "drivemax_winkelwagen_korting_v3",
+    language: "nl",
+    category: "MARKETING",
+    exampleImageUrl: V3_EXAMPLE_IMAGE,
+    components: [
+      { type: "HEADER", format: "IMAGE" },
+      {
+        type: "BODY",
+        text: "Hoi {{1}}, je *{{2}}* ligt nog in je winkelwagen bij Drivemax. Rond je bestelling af met *{{3}}% korting* via de knop hieronder.",
+        example: { body_text: [["Jan", "PlugWave", "20"]] },
+      },
+      { type: "FOOTER", text: V3_FOOTER },
+      {
+        type: "BUTTONS",
+        buttons: [
+          {
+            type: "URL",
+            text: "Naar mijn winkelwagen",
+            url: "https://www.drivemax.nl/{{1}}",
+            example: ["https://www.drivemax.nl/discount/20?redirect=%2F94257873235%2Fcheckouts%2Fac%2Fabc%2Frecover%3Fkey%3Dxyz&utm_source=whatsapp&utm_medium=recovery"],
+          },
+          { type: "QUICK_REPLY", text: "Geen berichten meer" },
+        ],
+      },
+    ],
+  },
+  {
+    name: "drivemax_winkelwagen_v3",
+    language: "nl",
+    category: "MARKETING",
+    exampleImageUrl: V3_EXAMPLE_IMAGE,
+    components: [
+      { type: "HEADER", format: "IMAGE" },
+      {
+        type: "BODY",
+        text: "Hoi {{1}}, je *{{2}}* ligt nog in je winkelwagen bij Drivemax. Rond je bestelling af via de knop hieronder.",
+        example: { body_text: [["Jan", "PlugWave"]] },
+      },
+      { type: "FOOTER", text: V3_FOOTER },
+      {
+        type: "BUTTONS",
+        buttons: [
+          {
+            type: "URL",
+            text: "Naar mijn winkelwagen",
+            url: "https://www.drivemax.nl/{{1}}",
+            example: ["https://www.drivemax.nl/94257873235/checkouts/ac/abc/recover?key=xyz&utm_source=whatsapp&utm_medium=recovery"],
+          },
+          { type: "QUICK_REPLY", text: "Geen berichten meer" },
+        ],
+      },
+    ],
+  },
 ];
 
 // Alleen status en Meta-foutcodes loggen, nooit de ruwe antwoordtekst (kan geheimen bevatten).
@@ -173,6 +242,64 @@ async function registerNumber(env = process.env, fetchFn = fetch, log = console.
   return { ok: true };
 }
 
+/**
+ * Voorbeeldfoto voor een template met een foto bovenaan. Meta wil daarvoor geen URL maar een
+ * "header_handle" uit de Resumable Upload API: foto ophalen, uploadsessie op de app openen, bytes
+ * uploaden. Geeft { handle } of { error } (alleen status/foutcodes, nooit het token).
+ */
+async function uploadExampleImage(env, fetchFn, imageUrl) {
+  const version = env.META_API_VERSION || "v26.0";
+  const appId = String(env.META_APP_ID || DEFAULT_META_APP_ID).trim();
+  if (!/^\d+$/.test(appId)) return { error: "META_APP_ID ongeldig" };
+  let bytes;
+  let type;
+  try {
+    const img = await fetchFn(imageUrl, { signal: AbortSignal.timeout(15000) });
+    type = String(img.headers?.get?.("content-type") || "").split(";")[0].trim().toLowerCase();
+    if (!img.ok) return { error: `foto ophalen: HTTP ${img.status}` };
+    if (!["image/jpeg", "image/png"].includes(type)) return { error: `foto is geen jpg/png (${type.replace(/[^a-z/+-]/g, "").slice(0, 30) || "?"})` };
+    bytes = Buffer.from(await img.arrayBuffer());
+  } catch (e) {
+    return { error: `foto ophalen mislukt (${e.name})` };
+  }
+  if (!bytes.length || bytes.length > MAX_EXAMPLE_BYTES) return { error: `foto ${bytes.length} bytes (max 5 MB)` };
+
+  const call = async (url, opts) => {
+    const res = await fetchFn(url, { ...opts, signal: AbortSignal.timeout(30000) });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* geen json */ }
+    return { ok: res.ok, status: res.status, json };
+  };
+  const qs = new URLSearchParams({ file_name: "drivemax-voorbeeld.jpg", file_length: String(bytes.length), file_type: type });
+  const session = await call(`https://graph.facebook.com/${version}/${appId}/uploads?${qs}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.META_TOKEN}` },
+  });
+  const sessionId = String(session.json?.id || "");
+  if (!session.ok || !/^upload:\S+$/.test(sessionId)) return { error: `uploadsessie (${errInfo(session)})` };
+  const up = await call(`https://graph.facebook.com/${version}/${sessionId}`, {
+    method: "POST",
+    headers: { Authorization: `OAuth ${env.META_TOKEN}`, file_offset: "0", "Content-Type": "application/octet-stream" },
+    body: bytes,
+  });
+  const handle = String(up.json?.h || "");
+  if (!up.ok || !handle) return { error: `upload (${errInfo(up)})` };
+  return { handle };
+}
+
+// Wat er echt naar Meta gaat: zonder eigen velden, en bij een foto bovenaan met de geüploade voorbeeldfoto.
+function metaBody(t, handle) {
+  const { exampleImageUrl, ...body } = t;
+  if (!exampleImageUrl) return body;
+  return {
+    ...body,
+    components: body.components.map((c) =>
+      c.type === "HEADER" && c.format === "IMAGE" ? { ...c, example: { header_handle: [handle] } } : c
+    ),
+  };
+}
+
 // 2) Ontbrekende templates aanmaken.
 async function ensureTemplates(env = process.env, fetchFn = fetch, log = console.log, templates = TEMPLATES) {
   const waba = env.META_WABA_ID;
@@ -193,7 +320,18 @@ async function ensureTemplates(env = process.env, fetchFn = fetch, log = console
       out.existing.push(t.name);
       continue;
     }
-    const c = await g(`${encodeURIComponent(waba)}/message_templates`, { method: "POST", body: t });
+    let handle = null;
+    if (t.exampleImageUrl) {
+      const up = await uploadExampleImage(env, fetchFn, t.exampleImageUrl);
+      if (!up.handle) {
+        // Volgende start opnieuw; tot dan blijft v2/v1 gewoon werken.
+        log(`Template ${t.name}: voorbeeldfoto uploaden mislukt (${scrub(up.error, env)}).`);
+        out.failed.push(t.name);
+        continue;
+      }
+      handle = up.handle;
+    }
+    const c = await g(`${encodeURIComponent(waba)}/message_templates`, { method: "POST", body: metaBody(t, handle) });
     if (!c.ok) {
       log(`Template ${t.name}: aanmaken mislukt (${errInfo(c)}).`);
       out.failed.push(t.name);
@@ -205,4 +343,4 @@ async function ensureTemplates(env = process.env, fetchFn = fetch, log = console
   return out;
 }
 
-module.exports = { registerNumber, ensureTemplates, scrub, TEMPLATES };
+module.exports = { registerNumber, ensureTemplates, scrub, metaBody, TEMPLATES, V3_FOOTER, V3_EXAMPLE_IMAGE };

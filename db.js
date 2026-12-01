@@ -239,6 +239,40 @@ async function markFailedByWaId(waMessageId, error) {
   ]);
 }
 
+// ---------- v3 (productfoto): terugval zonder foto ----------
+
+// a) Meta weigert v3 meteen: dezelfde claim gaat direct als v2/v1 de deur uit; template bijwerken.
+async function updateClaimTemplate(checkoutId, reminder, template) {
+  await pool.query(
+    `UPDATE sent_messages SET template=$3 WHERE checkout_id=$1 AND reminder=$2 AND status='pending'`,
+    [checkoutId, reminder, template]
+  );
+}
+
+// b) Meta meldt later (webhook) dat de foto niet te laden was (131052/131053): dan mag die checkout
+//    één keer opnieuw, zonder foto. Alleen een v3-regel met zo'n mediafout; na de herkansing staat er
+//    v2/v1 in de regel en kan het niet nog eens.
+const PHOTO_RETRY_WHERE = `checkout_id=$1 AND reminder=$2 AND status='failed' AND template = ANY($3::text[])
+  AND split_part(COALESCE(error, ''), ':', 1) IN ('131052','131053')`;
+
+async function canRetryWithoutPhoto(checkoutId, reminder, photoTemplates) {
+  const r = await pool.query(`SELECT 1 FROM sent_messages WHERE ${PHOTO_RETRY_WHERE}`, [checkoutId, reminder, photoTemplates]);
+  return r.rowCount > 0;
+}
+
+// Zelfde regel opnieuw claimen (pending) met het nieuwe template. Lukt dat niet, dan was een andere run sneller.
+async function reclaimWithoutPhoto(checkoutId, reminder, photoTemplates, m) {
+  const r = await pool.query(
+    `UPDATE sent_messages
+        SET status='pending', template=$4, discount_code=$5, first_name=$6, wa_message_id=NULL, sent_at=now(),
+            error=LEFT('eerder met foto: ' || COALESCE(error, ''), 500)
+      WHERE ${PHOTO_RETRY_WHERE}
+      RETURNING id`,
+    [checkoutId, reminder, photoTemplates, m.template, m.discountCode, m.firstName]
+  );
+  return r.rowCount > 0;
+}
+
 // Checkout alsnog afgerekend na ons bericht → telt als teruggekomen.
 async function markRecovered(checkoutId, completedAt, amount) {
   await pool.query(
@@ -502,6 +536,9 @@ module.exports = {
   markUnknown,
   markFailed,
   markFailedByWaId,
+  updateClaimTemplate,
+  canRetryWithoutPhoto,
+  reclaimWithoutPhoto,
   markRecovered,
   getOrCreateLink,
   resolveLink,

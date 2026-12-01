@@ -32,6 +32,7 @@ function _setTestHooks(h = {}) {
   if (h.sleep) sleep = h.sleep;
   shopifyTokenCache = { token: null, exp: 0 };
   discountCache.clear();
+  productNoteAt = 0;
 }
 
 // ---------- Configuratie (uit env, op het moment van gebruik gelezen) ----------
@@ -57,8 +58,11 @@ function cfg() {
     // Nieuwe, kortere berichten (22 nov). Alleen in gebruik zodra Meta ze heeft goedgekeurd.
     templateWithV2: e.TEMPLATE_KORTING_V2 || "drivemax_winkelwagen_korting_v2",
     templateWithoutV2: e.TEMPLATE_ZONDER_V2 || "drivemax_winkelwagen_v2",
+    // Met productfoto en korte productnaam (1 dec). Alleen in gebruik als Meta ze goedkeurde én er een foto is.
+    templateWithV3: e.TEMPLATE_KORTING_V3 || "drivemax_winkelwagen_korting_v3",
+    templateWithoutV3: e.TEMPLATE_ZONDER_V3 || "drivemax_winkelwagen_v3",
     metaWabaId: e.META_WABA_ID || "",
-    // Basis van de v2-knop: moet gelijk zijn aan de basis-URL in de v2-templates (setup-meta.js).
+    // Basis van de v2/v3-knop: moet gelijk zijn aan de basis-URL in de v2/v3-templates (setup-meta.js).
     shopLinkBase: (e.SHOP_LINK_BASE || "https://www.drivemax.nl").replace(/\/+$/, ""),
     // Basis van de korte link, bv. https://go.drivemax.nl (zonder slash op het eind).
     publicUrl: (e.PUBLIC_URL || (e.RAILWAY_PUBLIC_DOMAIN ? `https://${e.RAILWAY_PUBLIC_DOMAIN}` : "")).replace(/\/+$/, ""),
@@ -278,6 +282,133 @@ async function hasOrderedSince(customerGid, sinceISO) {
   return (data.orders?.nodes || []).length > 0;
 }
 
+// ---------- Productfoto en korte productnaam (v3) ----------
+
+// Regels die nooit de foto en naam leveren: verzekerde verzending en gratis cadeaus
+// (cadeau = eigen product van € 0 met tag dm-cadeau, titel "Gratis ...").
+const SKIP_LINE_TITLE = /verzekerde\s+verzending/i;
+const FREE_GIFT_TITLE = /^\s*gratis\b/i;
+const FREE_GIFT_TAG = "dm-cadeau";
+const PHOTO_WIDTH = 800; // genoeg voor WhatsApp, ±60 kB (max is 5 MB)
+const SHORT_NAME_MAX = 30;
+
+// Losse query per checkout (niet in de grote checkout-query): productgegevens vragen het recht
+// read_products. Ontbreekt dat, dan faalt alleen deze query en niet de hele run.
+const checkoutLinesQuery = (withProduct) => `
+  query ${withProduct ? "CheckoutProducts" : "CheckoutLines"}($id: ID!) {
+    node(id: $id) {
+      ... on AbandonedCheckout {
+        lineItems(first: 50) {
+          nodes {
+            title
+            originalTotalPriceSet { shopMoney { amount } }
+            discountedTotalPriceSet { shopMoney { amount } }
+            image { url }
+            ${withProduct ? `product {
+              title
+              tags
+              korteNaam: metafield(namespace: "dmx", key: "korte_naam") { value }
+              dmxTitel: metafield(namespace: "dmx", key: "titel") { value }
+              featuredMedia { ... on MediaImage { image { url } } }
+            }` : ""}
+          }
+        }
+      }
+    }
+  }`;
+
+const amountOf = (set) => {
+  const n = parseFloat(set?.shopMoney?.amount);
+  return Number.isFinite(n) ? n : 0;
+};
+
+function isSkippedLine(li) {
+  const titles = [li.title, li.product?.title].filter(Boolean).map(String);
+  if (titles.some((t) => SKIP_LINE_TITLE.test(t) || FREE_GIFT_TITLE.test(t))) return true;
+  if ((li.product?.tags || []).some((t) => String(t).trim().toLowerCase() === FREE_GIFT_TAG)) return true;
+  // Gratis cadeau: regel van € 0 (zelf € 0, of door een korting op € 0 gezet).
+  return amountOf(li.originalTotalPriceSet) <= 0 || amountOf(li.discountedTotalPriceSet) <= 0;
+}
+
+// Alleen een foto van de Shopify-CDN, 800 px breed en altijd jpg: de CDN geeft anders webp aan
+// wie daarom vraagt, en WhatsApp neemt alleen jpg en png. format=pjpg dwingt jpg af (getest 1 dec).
+function photoUrl(raw) {
+  let u;
+  try {
+    u = new URL(String(raw || ""));
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.hostname !== "cdn.shopify.com") return null;
+  u.searchParams.set("width", String(PHOTO_WIDTH));
+  u.searchParams.set("format", "pjpg");
+  return u.toString();
+}
+
+// Geen opmaaktekens (de naam staat tussen *sterretjes*), geen regeleinden of lange spaties (Meta weigert die).
+const cleanName = (t) => String(t || "").replace(/[*_~`]/g, "").replace(/\s+/g, " ").trim();
+
+// Afkappen op ±30 tekens, op een woordgrens.
+function cutName(t, max = SHORT_NAME_MAX) {
+  if (t.length <= max) return t;
+  const sp = t.slice(0, max + 1).lastIndexOf(" ");
+  return (sp > 0 ? t.slice(0, sp) : t.slice(0, max)).replace(/[\s,;:|–—-]+$/, "").trim();
+}
+
+/**
+ * Korte productnaam: eerst de metafield dmx.korte_naam, dan dmx.titel, anders de producttitel tot de
+ * eerste " – ", " | " of "(" (ook " — " en " - "). Altijd hooguit ±30 tekens.
+ * "PlugWave 2.0 – Draadloze Apple CarPlay ..." → "PlugWave 2.0".
+ */
+function shortProductName(li) {
+  const p = li.product || {};
+  const meta = cleanName(p.korteNaam?.value) || cleanName(p.dmxTitel?.value);
+  if (meta) return cutName(meta);
+  const title = cleanName(p.title || li.title);
+  const base = title.split(/\s[–—|-]\s|\(/)[0].trim();
+  return cutName(base || title);
+}
+
+/**
+ * De foto en naam voor v3: het product met het hoogste regelbedrag, zonder verzekerde verzending,
+ * gratis cadeaus en producten zonder foto. Geeft { url, name } of null.
+ */
+function pickPhoto(lines) {
+  const ranked = (lines || [])
+    .filter((li) => li && !isSkippedLine(li))
+    .sort((a, b) => amountOf(b.discountedTotalPriceSet) - amountOf(a.discountedTotalPriceSet)
+      || amountOf(b.originalTotalPriceSet) - amountOf(a.originalTotalPriceSet));
+  for (const li of ranked) {
+    // Hoofdfoto (featured image) van het product; zonder productgegevens de foto van de regel zelf.
+    const url = photoUrl(li.product?.featuredMedia?.image?.url || li.image?.url);
+    const name = shortProductName(li);
+    if (url && name) return { url, name };
+  }
+  return null;
+}
+
+// Hooguit eens per uur in de log dat productgegevens niet leesbaar zijn (bv. read_products ontbreekt).
+let productNoteAt = 0;
+
+async function checkoutPhoto(c) {
+  let data;
+  try {
+    data = await shopifyGraphQL(checkoutLinesQuery(true), { id: c.id });
+  } catch (e) {
+    if (Date.now() - productNoteAt > 3600000) {
+      productNoteAt = Date.now();
+      console.error(`  ! productgegevens niet leesbaar, foto van de winkelwagenregel en naam uit de titel (${scrubLog(e.message, 160)})`);
+    }
+    try {
+      data = await shopifyGraphQL(checkoutLinesQuery(false), { id: c.id });
+    } catch (e2) {
+      console.error(`  ! geen productfoto voor ${c.name}: ${scrubLog(e2.message, 160)}`);
+      return null;
+    }
+  }
+  return pickPhoto(data?.node?.lineItems?.nodes);
+}
+
 
 // ---------- Kortingscode controleren ----------
 
@@ -478,13 +609,27 @@ function shopLinkSuffix(targetUrl, reminder) {
   return (u.pathname + u.search).replace(/^\/+/, "");
 }
 
-async function sendTemplate(phone, templateName, metaLang, bodyParams, { buttonParam, optOutButton }) {
-  const components = [
+// v3 zeker (4xx met code) geweigerd om iets wat alleen v3 heeft: de foto/kop, de extra parameter of het
+// template zelf. Dan gaat hetzelfde bericht meteen zonder foto (v2, anders v1). Andere fouten (afgemeld,
+// limiet, ongeldig nummer) zouden bij v2 net zo goed misgaan: daar geen tweede poging.
+const V3_FALLBACK_CODES = new Set([100, 131008, 131009, 131052, 131053, 132000, 132001, 132005, 132007, 132012, 132015, 132016]);
+// Template bestaat niet (meer), is gepauzeerd of uitgezet: even niet meer proberen.
+const TEMPLATE_GONE_CODES = new Set([132001, 132015, 132016]);
+
+function markTemplateUnusable(name, lang) {
+  templateStatusCache.set(`${name}|${lang}`, { ok: false, until: Date.now() + 10 * 60000 });
+}
+
+async function sendTemplate(phone, templateName, metaLang, bodyParams, { buttonParam, optOutButton, headerImage }) {
+  const components = [];
+  // v3: productfoto bovenaan (link naar de Shopify-CDN; Meta haalt hem zelf op).
+  if (headerImage) components.push({ type: "header", parameters: [{ type: "image", image: { link: headerImage } }] });
+  components.push(
     { type: "body", parameters: bodyParams.map((t) => ({ type: "text", text: t })) },
     // Knop 0 = linkknop; alleen het laatste stuk van de URL is variabel
-    // (v1: korte code achter go.drivemax.nl/r/, v2: pad op www.drivemax.nl).
-    { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: buttonParam }] },
-  ];
+    // (v1: korte code achter go.drivemax.nl/r/, v2 en v3: pad op www.drivemax.nl).
+    { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: buttonParam }] }
+  );
   if (optOutButton) {
     // Knop 1 = afmeldknop "Geen berichten meer". Vaste payload, zodat de webhook niet op tekst hoeft te matchen.
     components.push({ type: "button", sub_type: "quick_reply", index: "1", parameters: [{ type: "payload", payload: OPT_OUT_PAYLOAD }] });
@@ -929,8 +1074,15 @@ async function doRun({ dryRun = false } = {}) {
     const metaLang = COUNTRY_LANG[country];
     if (await db.isOptedOut(phone)) { out.skipped.optOut++; continue; }
 
+    // v3-templates (met foto): een checkout waarvan Meta later meldde dat de foto niet te laden was,
+    // krijgt één herkansing zonder foto.
+    const photoTemplates = [c0.templateWithV3, c0.templateWithoutV3];
     for (const r of due) {
-      if (await db.hasSent(c.id, r.n)) continue;
+      let photoRetry = false;
+      if (await db.hasSent(c.id, r.n)) {
+        if (!(await db.canRetryWithoutPhoto(c.id, r.n, photoTemplates))) continue;
+        photoRetry = true;
+      }
       // Herinnering 2 nooit vlak na herinnering 1 (bv. als beide tegelijk aan de beurt zijn na een storing).
       if (r.n > 1) {
         const prev = await db.lastSentAt(c.id);
@@ -966,28 +1118,43 @@ async function doRun({ dryRun = false } = {}) {
       }
 
       const nameFallback = s.nameFallback?.[langKey(metaLang)] || "there";
-      let firstName = firstNameOf(c, nameFallback);
-      // Nieuwe korte versie (v2) zodra Meta die heeft goedgekeurd; anders de bestaande (v1).
+      const fullFirstName = firstNameOf(c, nameFallback);
+      // v2 en v3 moeten kort blijven: een heel lange voornaam wordt de gewone begroeting.
+      const shortFirstName = fullFirstName.length > V2_MAX_NAME ? nameFallback : fullFirstName;
+      const v3Name = discount ? c0.templateWithV3 : c0.templateWithoutV3;
       const v2Name = discount ? c0.templateWithV2 : c0.templateWithoutV2;
-      const useV2 = await isTemplateApproved(v2Name, metaLang);
-      // v2 moet zonder "Read more" passen: een heel lange voornaam wordt de gewone begroeting.
-      if (useV2 && firstName.length > V2_MAX_NAME) firstName = nameFallback;
-      const template = useV2 ? v2Name : discount ? c0.templateWith : c0.templateWithout;
-      const params = discount ? [firstName, discount.percentText] : [firstName];
+      // v3 (productfoto + korte naam) alleen als Meta hem goedkeurde én er een geschikte foto is; bij de
+      // herkansing na een mislukte foto nooit. Anders v2 als die is goedgekeurd, anders v1.
+      const photo = !photoRetry && (await isTemplateApproved(v3Name, metaLang)) ? await checkoutPhoto(c) : null;
+      const fallbackKind = (await isTemplateApproved(v2Name, metaLang)) ? "v2" : "v1";
+      const pct = discount?.percentText;
+      const messageFor = (kind) => {
+        if (kind === "v3") {
+          return { kind, template: v3Name, firstName: shortFirstName, headerImage: photo.url,
+            params: discount ? [shortFirstName, photo.name, pct] : [shortFirstName, photo.name] };
+        }
+        if (kind === "v2") return { kind, template: v2Name, firstName: shortFirstName, params: discount ? [shortFirstName, pct] : [shortFirstName] };
+        const firstName = fullFirstName;
+        return { kind, template: discount ? c0.templateWith : c0.templateWithout, firstName, params: discount ? [firstName, pct] : [firstName] };
+      };
+      let msg = messageFor(photo ? "v3" : fallbackKind);
       const targetUrl = discount ? discountUrl(c.abandonedCheckoutUrl, discount.code) : c.abandonedCheckoutUrl;
       const plan = {
-        checkout: c.name, reminder: r.n, phone: maskPhone(phone), country, template,
+        checkout: c.name, reminder: r.n, phone: maskPhone(phone), country, template: msg.template,
         discount: discount ? `${discount.code} (${discount.percentText}%)` : null, note: discountNote,
       };
       if (dryRun) { out.planned.push(plan); continue; }
 
       // Eerst vastleggen, dan pas versturen: valt de app halverwege om, dan nooit dubbel.
-      const claimed = await db.claimSend({
-        checkoutId: c.id, checkoutName: c.name, reminder: r.n, phoneMasked: maskPhone(phone), phoneHash: hashPhone(phone),
-        firstName, amount: parseFloat(c.totalPriceSet?.shopMoney?.amount || 0), product: c.lineItems?.nodes?.[0]?.title || "",
-        lang: langKey(metaLang), country, template, discountCode: discount ? discount.code : null,
-      });
-      if (!claimed) continue;
+      // (Herkansing zonder foto: de bestaande, mislukte regel wordt pas vlak vóór versturen opnieuw geclaimd.)
+      if (!photoRetry) {
+        const claimed = await db.claimSend({
+          checkoutId: c.id, checkoutName: c.name, reminder: r.n, phoneMasked: maskPhone(phone), phoneHash: hashPhone(phone),
+          firstName: msg.firstName, amount: parseFloat(c.totalPriceSet?.shopMoney?.amount || 0), product: c.lineItems?.nodes?.[0]?.title || "",
+          lang: langKey(metaLang), country, template: msg.template, discountCode: discount ? discount.code : null,
+        });
+        if (!claimed) continue;
+      }
       const linkCode = await db.getOrCreateLink(c.id, r.n, targetUrl);
 
       // Laatste controle vlak vóór versturen: zijn de instellingen tijdens de run veranderd
@@ -997,16 +1164,41 @@ async function doRun({ dryRun = false } = {}) {
       let why = JSON.stringify(mergeSettings(now)) !== fingerprint ? "stopped" : settingsBlock(now, country, phone, false);
       if (!why && (await db.isOptedOut(phone))) why = "optOut";
       if (why) {
-        await db.releaseClaim(c.id, r.n);
+        if (!photoRetry) await db.releaseClaim(c.id, r.n);
         out.skipped[why]++;
         if (why === "stopped") break checkoutLoop;
         continue;
       }
+      if (photoRetry) {
+        const reclaimed = await db.reclaimWithoutPhoto(c.id, r.n, photoTemplates, {
+          template: msg.template, discountCode: discount ? discount.code : null, firstName: msg.firstName,
+        });
+        if (!reclaimed) continue; // een andere run was sneller
+        console.log(`  ↻ foto kwam niet aan bij ${c.name}; herkansing zonder foto (${msg.template})`);
+      }
 
-      const buttonParam = useV2 ? shopLinkSuffix(targetUrl, r.n) : linkCode;
-      const res = await sendTemplate(phone, template, metaLang, params, { buttonParam, optOutButton: now.optOutButton !== false });
-      // Foutmelding van Meta veilig maken: geen link met checkout-sleutel, geen geheimen of nummers.
-      const metaErr = () => scrubLog(`${res.error.code ?? "?"}: ${res.error.message}`.split(buttonParam).join("[link]").replace(/https?:\/\/\S+/g, "[link]").replace(/\S*(?:checkouts|redirect=|key=|discount\/|utm_)\S*/g, "[link]"), 300);
+      const optOutButton = now.optOutButton !== false;
+      const sendMsg = (m) => {
+        const buttonParam = m.kind === "v1" ? linkCode : shopLinkSuffix(targetUrl, r.n);
+        return sendTemplate(phone, m.template, metaLang, m.params, { buttonParam, optOutButton, headerImage: m.headerImage })
+          .then((res) => ({ res, buttonParam }));
+      };
+      let { res, buttonParam } = await sendMsg(msg);
+      // Foutmelding van Meta veilig maken: geen link met checkout-sleutel, geen geheimen, nummers of voornaam.
+      const metaErr = () => {
+        let t = `${res.error.code ?? "?"}: ${res.error.message}`.split(buttonParam).join("[link]");
+        if (msg.firstName !== nameFallback && msg.firstName.length >= 2) t = t.split(msg.firstName).join("[naam]");
+        return scrubLog(t.replace(/https?:\/\/\S+/g, "[link]").replace(/\S*(?:checkouts|redirect=|key=|discount\/|utm_)\S*/g, "[link]"), 300);
+      };
+      // v3 zeker geweigerd om de foto, de kop of het template: meteen zonder foto (v2, anders v1).
+      if (msg.kind === "v3" && !res.ok && !res.unclear && V3_FALLBACK_CODES.has(Number(res.error.code))) {
+        console.error(`  ! ${msg.template} → ${maskPhone(phone)} geweigerd (${metaErr()}); zelfde bericht zonder foto (${c.name})`);
+        if (TEMPLATE_GONE_CODES.has(Number(res.error.code))) markTemplateUnusable(msg.template, metaLang);
+        msg = messageFor(fallbackKind);
+        await db.updateClaimTemplate(c.id, r.n, msg.template);
+        ({ res, buttonParam } = await sendMsg(msg));
+      }
+      const template = msg.template;
       if (res.ok) {
         await db.markSent(c.id, r.n, res.id);
         out.sent++;
@@ -1043,6 +1235,9 @@ module.exports = {
   runRecovery,
   isTemplateApproved,
   shopLinkSuffix,
+  pickPhoto,
+  photoUrl,
+  shortProductName,
   _resetTemplateCache: () => templateStatusCache.clear(),
   getRecovered,
   getDiscountInfo,

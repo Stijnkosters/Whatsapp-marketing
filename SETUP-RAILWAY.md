@@ -398,3 +398,11 @@ WhatsApp Manager bij het nummer (nu: High).
 - De app gebruikt v2 pas als Meta ze heeft goedgekeurd (status wordt 30 min onthouden); tot dan, of bij afkeuring, gaat v1 zoals voorheen.
 - Optioneel: `TEMPLATE_KORTING_V2`, `TEMPLATE_ZONDER_V2`, `SHOP_LINK_BASE` (standaard https://www.drivemax.nl). Nodig: `META_WABA_ID` (staat er al).
 - Klikken via go.drivemax.nl/r/ tellen alleen nog voor v1; v2-bezoeken herken je in Shopify aan utm_source=whatsapp.
+
+## Productfoto v3 (1 dec 2026)
+- Bij opstarten dient de app `drivemax_winkelwagen_korting_v3` en `drivemax_winkelwagen_v3` in: hoofdfoto van het product bovenaan, korte productnaam in de tekst, voettekst "drivemax.nl · Gratis verzending · 30 dagen bedenktijd", knop "Naar mijn winkelwagen" naar www.drivemax.nl en "Geen berichten meer". Meta wil bij een foto bovenaan een geüploade voorbeeldfoto: de app uploadt de hoofdfoto van de PlugWave via de Meta-app (`META_APP_ID`, standaard 1882528539746162 = Drivemax Recovery).
+- Keuze per bericht: v3 als Meta hem heeft goedgekeurd én er een geschikte foto is (product met het hoogste regelbedrag; verzekerde verzending, gratis cadeaus en producten zonder foto tellen niet). Anders v2 (als goedgekeurd), anders v1.
+- Foto = Shopify-CDN met `&width=800&format=pjpg` (±60 kB, altijd jpg). Korte naam = metafield `dmx.korte_naam`, anders `dmx.titel`, anders de titel tot " – ", " | " of "(" (max ±30 tekens).
+- Productgegevens (hoofdfoto, metafields) vragen het Shopify-recht `read_products`. Zonder dat recht pakt de app de foto van de winkelwagenregel en de naam uit de titel.
+- Weigert Meta v3 meteen (foto, kop of template), dan gaat hetzelfde bericht direct zonder foto. Meldt Meta later dat de foto niet te laden was (131052/131053), dan krijgt die checkout bij de volgende run één herkansing zonder foto.
+- Optioneel: `TEMPLATE_KORTING_V3`, `TEMPLATE_ZONDER_V3`, `META_APP_ID`.

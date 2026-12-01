@@ -26,6 +26,9 @@ delete process.env.TEMPLATE_KORTING;
 delete process.env.TEMPLATE_ZONDER;
 delete process.env.TEMPLATE_KORTING_V2;
 delete process.env.TEMPLATE_ZONDER_V2;
+delete process.env.TEMPLATE_KORTING_V3;
+delete process.env.TEMPLATE_ZONDER_V3;
+delete process.env.META_APP_ID;
 delete process.env.SHOP_LINK_BASE;
 delete process.env.META_WABA_ID;
 // Mail-seintje standaard uit in de tests (geen SMTP); tests die mail nodig hebben zetten nep-waarden.
@@ -40,6 +43,10 @@ const I = require("./inbox");
 
 // Zelfde als in db.js: deze statussen tellen als "misschien aangekomen".
 const MAYBE_DELIVERED = ["sent", "pending", "unknown"];
+
+// Mislukte v3-regel met een mediafout (131052/131053) = één herkansing zonder foto.
+const photoRetryRow = (r, id, n, tpls) => r.checkoutId === id && r.reminder === n && r.status === "failed"
+  && tpls.includes(r.template) && ["131052", "131053"].includes(String(r.error || "").split(":")[0]);
 
 function memDb(settings) {
   const st = { settings: mergeSettings(settings), rows: [], links: [], optOuts: new Map(), settingsReads: 0, locked: false, inbound: [], replies: [] };
@@ -66,6 +73,15 @@ function memDb(settings) {
     async markFailedByWaId(wa, error) {
       const r = st.rows.find((x) => x.wa === wa); if (r) Object.assign(r, { status: "failed", error });
       const a = st.replies.find((x) => x.wa_message_id === wa); if (a) Object.assign(a, { status: "failed", error });
+    },
+    // v3-terugval: zelfde regels als db.js (updateClaimTemplate, canRetryWithoutPhoto, reclaimWithoutPhoto).
+    async updateClaimTemplate(id, n, template) { const r = st.rows.find((x) => x.checkoutId === id && x.reminder === n && x.status === "pending"); if (r) r.template = template; },
+    async canRetryWithoutPhoto(id, n, tpls) { return st.rows.some((r) => photoRetryRow(r, id, n, tpls)); },
+    async reclaimWithoutPhoto(id, n, tpls, m) {
+      const r = st.rows.find((x) => photoRetryRow(x, id, n, tpls));
+      if (!r) return false;
+      Object.assign(r, { status: "pending", template: m.template, discountCode: m.discountCode, firstName: m.firstName, wa: null, at: Date.now(), error: "eerder met foto: " + r.error });
+      return true;
     },
     async markRecovered(id, at, amount) { for (const r of st.rows) if (r.checkoutId === id && r.status === "sent") Object.assign(r, { recoveredAt: at, amount }); },
     async getOrCreateLink(id, n, url) {
@@ -157,6 +173,8 @@ function resetWorld(settings = {}) {
     calls: [],
     queries: [],
     mails: [],
+    photoQueries: [],
+    attempts: [],
   };
   const db = memDb({ enabled: true, testMode: false, activeSince: iso(2 * DAY), ...settings });
   // Standaard een nep-mailer die alleen onthoudt wat er gemaild zou worden.
@@ -185,6 +203,17 @@ global.fetch = async (url, init = {}) => {
       return json({ data: { codeDiscountNodeByCode: world.discount } });
     }
     if (query.includes("orders(")) return json({ data: { orders: { nodes: world.ordersFor(variables.q) } } });
+    if (query.includes("node(id:")) {
+      // Productfoto (v3): regels van één checkout. Met productgegevens alleen als read_products er is.
+      const withProduct = query.includes("product {");
+      world.photoQueries.push(withProduct ? "met product" : "zonder product");
+      if (withProduct && world.productDenied) {
+        return json({ errors: [{ message: "Access denied for product field. Required access: `read_products` access scope.", extensions: { code: "ACCESS_DENIED" } }], data: { node: null } });
+      }
+      const c = world.checkouts.find((x) => x.id === variables.id);
+      const nodes = (c?._lines || []).map(({ product, ...rest }) => (withProduct ? { ...rest, product } : rest));
+      return json({ data: { node: { lineItems: { nodes } } } });
+    }
     throw new Error("Onbekende Shopify-query in test");
   }
   if (url.startsWith("https://graph.facebook.com/v26.0/waba-test/message_templates?name=")) {
@@ -200,6 +229,9 @@ global.fetch = async (url, init = {}) => {
     if (world.metaUnclear === "500") { world.unclearSends++; return json({ error: { code: 131000, message: "Something went wrong" } }, 500); }
     if (world.metaUnclear === "geen-id") { world.unclearSends++; return json({ messaging_product: "whatsapp" }); }
     if (world.metaError) return json({ error: world.metaError }, 400);
+    world.attempts.push(body.template?.name || body.type);
+    if (world.metaErrorFor?.[body.template?.name]) return json({ error: world.metaErrorFor[body.template.name] }, 400);
+    if (world.metaUnclearFor && world.metaUnclearFor === body.template?.name) { world.unclearSends++; throw new TypeError("fetch failed (socket hang up)"); }
     if (body.type === "text" && world.textError) return json({ error: world.textError }, 400);
     if (body.type === "text" && world.onText) await world.onText();
     world.sends.push(body);
@@ -207,6 +239,25 @@ global.fetch = async (url, init = {}) => {
   }
   throw new Error(`Onverwachte netwerkcall in test: ${url}`);
 };
+
+// Eén winkelwagenregel zoals Shopify hem geeft (met product = featured image en dmx-metafields).
+const cdn = (f) => `https://cdn.shopify.com/s/files/1/0942/5787/3235/files/${f}?v=1794320861`;
+function line(title, amount, o = {}) {
+  const slug = title.split(/\s/)[0].toLowerCase().replace(/[^a-z0-9]/g, "");
+  return {
+    title,
+    originalTotalPriceSet: { shopMoney: { amount: String(o.orig ?? amount) } },
+    discountedTotalPriceSet: { shopMoney: { amount: String(amount) } },
+    image: o.noImage ? null : { url: o.lineImage || cdn(`${slug}-variant.jpg`) },
+    product: o.noProduct ? null : {
+      title,
+      tags: o.tags || [],
+      korteNaam: o.kort ? { value: o.kort } : null,
+      dmxTitel: o.titel ? { value: o.titel } : null,
+      featuredMedia: o.noImage ? null : { image: { url: o.featured || cdn(`${slug}-hoofdfoto.jpg`) } },
+    },
+  };
+}
 
 let nextId = 1;
 function checkout(o = {}) {
@@ -232,12 +283,14 @@ function checkout(o = {}) {
     billingAddress: addr,
     shippingAddress: addr,
     lineItems: { nodes: [{ title: "DiagMax", quantity: 1 }] },
+    // Regels zoals de losse productfoto-query (v3) ze teruggeeft.
+    _lines: o.lines || [line("DiagMax – OBD2 scanner voor auto diagnose en foutcode uitlezen", 49.95, { kort: "DiagMax" })],
   };
   world.checkouts.push(c);
   return c;
 }
 
-const bodyParams = (send) => send.template.components[0].parameters.map((p) => p.text);
+const bodyParams = (send) => send.template.components.find((c) => c.type === "body").parameters.map((p) => p.text);
 const urlButton = (send) => send.template.components.find((c) => c.sub_type === "url");
 
 // ---------- Tests ----------
@@ -1267,7 +1320,7 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     const posts = calls.filter((c) => c.method === "POST");
     assert.equal(posts.length, 3);
     assert.equal(posts[0].body.name, "drivemax_winkelwagen");
-    assert.equal(TEMPLATES.length, 4);
+    assert.equal(TEMPLATES.length, 6); // v1, v2 en v3 (v3 hier niet op te vragen → mislukt, volgende start opnieuw)
   });
 }
 
@@ -1453,5 +1506,417 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     await R.runRecovery();
     assert.equal(world.sends[0].template.name, "drivemax_winkelwagen_korting");
     assert.ok(!world.calls.some((u) => u.includes("message_templates")));
+  });
+}
+
+// ---------- v3: productfoto bovenaan en korte productnaam (1 dec) ----------
+{
+  const { TEMPLATES, ensureTemplates, metaBody, V3_FOOTER, V3_EXAMPLE_IMAGE } = require("./setup-meta");
+  const v3 = TEMPLATES.filter((t) => t.name.endsWith("_v3"));
+  const FOOTER = "drivemax.nl · Gratis verzending · 30 dagen bedenktijd";
+  const V3_KORTING = "drivemax_winkelwagen_korting_v3";
+  const V3_ZONDER = "drivemax_winkelwagen_v3";
+  const ALL_APPROVED = {
+    drivemax_winkelwagen_korting_v3: "APPROVED", drivemax_winkelwagen_v3: "APPROVED",
+    drivemax_winkelwagen_korting_v2: "APPROVED", drivemax_winkelwagen_v2: "APPROVED",
+  };
+  const withWaba = async (fn) => {
+    process.env.META_WABA_ID = "waba-test";
+    R._resetTemplateCache();
+    try { await fn(); } finally { delete process.env.META_WABA_ID; R._resetTemplateCache(); }
+  };
+  const header = (send) => send.template.components.find((c) => c.type === "header");
+  const PLUGWAVE = "PlugWave 2.0 – Draadloze Apple CarPlay & Android Auto USB Adapter voor Auto";
+
+  test("v3-templates: tekst zoals goedgekeurd, voettekst zonder WebwinkelKeur, foto bovenaan, knoppen als v2", () => {
+    assert.deepEqual(v3.map((t) => t.name), [V3_KORTING, V3_ZONDER]);
+    assert.equal(V3_FOOTER, FOOTER);
+    assert.equal(FOOTER.length, 53);
+    const bodies = {
+      [V3_KORTING]: "Hoi {{1}}, je *{{2}}* ligt nog in je winkelwagen bij Drivemax. Rond je bestelling af met *{{3}}% korting* via de knop hieronder.",
+      [V3_ZONDER]: "Hoi {{1}}, je *{{2}}* ligt nog in je winkelwagen bij Drivemax. Rond je bestelling af via de knop hieronder.",
+    };
+    for (const t of v3) {
+      assert.equal(t.category, "MARKETING");
+      assert.equal(t.language, "nl");
+      assert.deepEqual(t.components[0], { type: "HEADER", format: "IMAGE" });
+      const body = t.components.find((c) => c.type === "BODY");
+      assert.equal(body.text, bodies[t.name]);
+      // Voorbeeldwaarden: evenveel als er {{n}} in de tekst staan; productnaam = PlugWave.
+      assert.equal(body.example.body_text[0].length, (body.text.match(/\{\{\d\}\}/g) || []).length);
+      assert.equal(body.example.body_text[0][1], "PlugWave");
+      const footer = t.components.find((c) => c.type === "FOOTER").text;
+      assert.equal(footer, FOOTER);
+      assert.ok(footer.length <= 60 && !/webwinkelkeur|8,2/i.test(footer));
+      const btns = t.components.find((c) => c.type === "BUTTONS").buttons;
+      assert.equal(btns[0].type, "URL");
+      assert.equal(btns[0].text, "Naar mijn winkelwagen");
+      assert.equal(btns[0].url, "https://www.drivemax.nl/{{1}}");
+      assert.ok(btns[0].example[0].startsWith("https://www.drivemax.nl/"));
+      assert.deepEqual(btns[1], { type: "QUICK_REPLY", text: "Geen berichten meer" });
+      // Voorbeeldfoto voor Meta: echte hoofdfoto van de PlugWave op de Shopify-CDN, 800 breed, jpg.
+      assert.equal(t.exampleImageUrl, V3_EXAMPLE_IMAGE);
+      const u = new URL(V3_EXAMPLE_IMAGE);
+      assert.equal(u.hostname, "cdn.shopify.com");
+      assert.ok(u.pathname.endsWith("/plugwave-galerij-01-hoofdfoto.jpg"));
+      assert.equal(u.searchParams.get("width"), "800");
+      assert.equal(u.searchParams.get("format"), "pjpg");
+      // Wat naar Meta gaat: zonder eigen veld, met de geüploade voorbeeldfoto als header_handle.
+      const sent = metaBody(t, "4::handle");
+      assert.ok(!("exampleImageUrl" in sent));
+      assert.deepEqual(sent.components[0], { type: "HEADER", format: "IMAGE", example: { header_handle: ["4::handle"] } });
+      assert.ok(!("example" in t.components[0]), "origineel blijft ongewijzigd");
+    }
+    // v1/v2 gaan ongewijzigd naar Meta.
+    const v2 = TEMPLATES.find((t) => t.name === "drivemax_winkelwagen_v2");
+    assert.deepEqual(metaBody(v2, null), v2);
+  });
+
+  // Nep-Meta voor setup-meta met de Resumable Upload API.
+  function uploadFetch({ existing = [], imageStatus = 200, imageType = "image/jpeg", sessionFail = false } = {}) {
+    const calls = [];
+    const fn = async (url, opts = {}) => {
+      const method = opts.method || "GET";
+      calls.push({ url, method, headers: opts.headers || {}, body: opts.body });
+      const res = (status, obj) => ({ ok: status < 400, status, text: async () => JSON.stringify(obj) });
+      if (url.startsWith("https://cdn.shopify.com/")) {
+        return { ok: imageStatus < 400, status: imageStatus, headers: { get: () => imageType }, arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]).buffer };
+      }
+      if (url.includes("/message_templates?name=")) {
+        const name = decodeURIComponent(url.split("name=")[1].split("&")[0]);
+        return res(200, { data: existing.includes(name) ? [{ name, language: "nl", status: "APPROVED" }] : [] });
+      }
+      if (method === "POST" && /\/1882528539746162\/uploads\?/.test(url)) return sessionFail ? res(400, { error: { code: 100, message: "token tok-geheim-9 ongeldig" } }) : res(200, { id: "upload:MTphdHRh?sig=ARZ" });
+      if (method === "POST" && url.endsWith("/upload:MTphdHRh?sig=ARZ")) return res(200, { h: "4::aWdvZWQ=" });
+      if (method === "POST" && url.endsWith("/message_templates")) return res(200, { id: "77", status: "PENDING" });
+      return res(404, { error: { code: 1 } });
+    };
+    return { fn, calls };
+  }
+  const OLD = ["drivemax_winkelwagen_korting", "drivemax_winkelwagen", "drivemax_winkelwagen_korting_v2", "drivemax_winkelwagen_v2"];
+
+  test("setup-meta: v3 ontbreekt → voorbeeldfoto geüpload (sessie op de app, OAuth-upload) en ingediend met header_handle", async () => {
+    const { fn, calls } = uploadFetch({ existing: OLD });
+    const lines = [];
+    const r = await ensureTemplates({ META_TOKEN: "tok-geheim-9", META_WABA_ID: "w" }, fn, (l) => lines.push(l));
+    assert.deepEqual(r.existing, OLD);
+    assert.deepEqual(r.created, [V3_KORTING, V3_ZONDER]);
+    assert.deepEqual(r.failed, []);
+    const img = calls.filter((c) => c.url === V3_EXAMPLE_IMAGE);
+    assert.equal(img.length, 2); // per template één keer
+    const session = calls.find((c) => c.url.includes("/uploads?"));
+    const q = new URL(session.url).searchParams;
+    assert.equal(q.get("file_type"), "image/jpeg");
+    assert.equal(q.get("file_length"), "7");
+    assert.ok(!session.url.includes("tok-geheim-9"), "token niet in de URL");
+    assert.equal(session.headers.Authorization, "Bearer tok-geheim-9");
+    const up = calls.find((c) => c.url.endsWith("/upload:MTphdHRh?sig=ARZ"));
+    assert.equal(up.headers.Authorization, "OAuth tok-geheim-9");
+    assert.equal(up.headers.file_offset, "0");
+    assert.equal(up.body.length, 7);
+    const posts = calls.filter((c) => c.method === "POST" && c.url.endsWith("/message_templates")).map((c) => JSON.parse(c.body));
+    assert.deepEqual(posts.map((p) => p.name), [V3_KORTING, V3_ZONDER]);
+    for (const p of posts) {
+      assert.deepEqual(p.components[0], { type: "HEADER", format: "IMAGE", example: { header_handle: ["4::aWdvZWQ="] } });
+      assert.ok(!("exampleImageUrl" in p));
+      assert.equal(p.components.find((c) => c.type === "FOOTER").text, FOOTER);
+    }
+    assert.ok(!lines.join("\n").includes("tok-geheim-9"));
+  });
+
+  test("setup-meta: META_APP_ID overschrijft de app; foto of upload mislukt → v3 niet ingediend (volgende start opnieuw), geen token in de log", async () => {
+    // Andere app-id: de sessie gaat naar die app.
+    {
+      const { fn, calls } = uploadFetch({ existing: OLD });
+      await ensureTemplates({ META_TOKEN: "t", META_WABA_ID: "w", META_APP_ID: "555" }, fn, () => {});
+      assert.ok(calls.some((c) => c.url.includes("/555/uploads?")));
+    }
+    for (const [label, opts] of [["foto 404", { imageStatus: 404 }], ["foto is webp", { imageType: "image/webp" }], ["uploadsessie geweigerd", { sessionFail: true }]]) {
+      const { fn, calls } = uploadFetch({ existing: OLD, ...opts });
+      const lines = [];
+      const r = await ensureTemplates({ META_TOKEN: "tok-geheim-9", META_WABA_ID: "w" }, fn, (l) => lines.push(l));
+      assert.deepEqual(r.failed, [V3_KORTING, V3_ZONDER], label);
+      assert.deepEqual(r.created, [], label);
+      assert.ok(!calls.some((c) => c.method === "POST" && c.url.endsWith("/message_templates")), label);
+      assert.match(lines.join("\n"), /voorbeeldfoto uploaden mislukt/, label);
+      assert.ok(!lines.join("\n").includes("tok-geheim-9"), label);
+    }
+  });
+
+  test("fotokeuze: product met het hoogste regelbedrag; verzekerde verzending, gratis cadeau en product zonder foto overgeslagen", () => {
+    const lines = [
+      line("Verzekerde verzending", 2.95, { featured: cdn("Verzekerde_verzending.png") }),
+      line("Gratis 32GB SD-kaart", 0, { orig: 0 }),
+      line("Cadeautje", 0, { orig: 9.95, kort: "Cadeau" }), // door korting op € 0
+      line("Ebook", 4.95, { tags: ["dm-cadeau", "hide-product"] }),
+      line("Navion One – Draadloze Apple CarPlay & Android Auto voor elke auto", 149.95, { noImage: true, kort: "Navion One" }),
+      line(PLUGWAVE, 39.95, { kort: "PlugWave" }),
+      line("Holdify™ – 360° Verstelbare Auto Telefoonhouder", 79.9, { orig: 99.9, kort: "Holdify" }),
+    ];
+    // Navion One is het duurst maar heeft geen foto → Holdify (79,90 voor 2 stuks) vóór PlugWave (39,95).
+    assert.deepEqual(R.pickPhoto(lines), { url: cdn("holdify-hoofdfoto.jpg") + "&width=800&format=pjpg", name: "Holdify" });
+    assert.equal(R.pickPhoto(lines.slice(0, 5)), null, "alleen verzekering, cadeaus en een product zonder foto → geen v3");
+    assert.equal(R.pickPhoto([]), null);
+    // Zonder productgegevens (read_products ontbreekt): foto van de regel zelf en naam uit de titel.
+    const bare = lines.map(({ product, ...rest }) => rest);
+    assert.deepEqual(R.pickPhoto(bare), { url: cdn("holdify-variant.jpg") + "&width=800&format=pjpg", name: "Holdify™" });
+  });
+
+  test("foto-URL: alleen de Shopify-CDN, 800 px breed en altijd jpg (format=pjpg)", () => {
+    const u = new URL(R.photoUrl(cdn("plugwave-galerij-01-hoofdfoto.jpg")));
+    assert.equal(u.hostname, "cdn.shopify.com");
+    assert.equal(u.searchParams.get("v"), "1794320861");
+    assert.equal(u.searchParams.get("width"), "800");
+    assert.equal(u.searchParams.get("format"), "pjpg");
+    assert.ok(R.photoUrl(cdn("x.png")).endsWith("x.png?v=1794320861&width=800&format=pjpg"));
+    assert.equal(new URL(R.photoUrl("https://cdn.shopify.com/s/files/1/x.jpg?v=1&width=2048")).searchParams.getAll("width").join(), "800");
+    for (const bad of ["http://cdn.shopify.com/x.jpg", "https://drivemax.nl/cdn/shop/files/x.jpg", "https://evil.test/cdn.shopify.com/x.jpg", "", null, "geen url"]) {
+      assert.equal(R.photoUrl(bad), null, String(bad));
+    }
+  });
+
+  test("korte naam: dmx.korte_naam, dan dmx.titel, anders titel tot ' – ', ' | ' of '('; hooguit ±30 tekens; geen sterretjes", () => {
+    const name = (title, o) => R.shortProductName(line(title, 10, o));
+    assert.equal(name(PLUGWAVE, { kort: "PlugWave" }), "PlugWave");
+    assert.equal(name(PLUGWAVE, { titel: "PlugWave CarPlay-adapter" }), "PlugWave CarPlay-adapter");
+    assert.equal(name(PLUGWAVE, { kort: "  ", titel: "PlugWave CarPlay-adapter" }), "PlugWave CarPlay-adapter");
+    assert.equal(name(PLUGWAVE), "PlugWave 2.0");
+    assert.equal(name("VoiceGuard Pro 1080P Dashcam | HD, Nachtzicht & Parkeerstand"), "VoiceGuard Pro 1080P Dashcam");
+    assert.equal(name("Hardwire Kit (24/7 parkeermodus)"), "Hardwire Kit");
+    assert.equal(name("Navion One - Draadloze CarPlay"), "Navion One");
+    assert.equal(name("ActionView 4K Action Camera met 170° Groothoek"), "ActionView 4K Action Camera"); // 47 → afgekapt op een woord
+    assert.equal(name("Superlangeproductnaamzonderspatiesdienietpast"), "Superlangeproductnaamzonderspa"); // geen spatie: hard op 30
+    assert.equal(name("x", { kort: "Fixly Precisie Schroevendraaierset" }), "Fixly Precisie"); // 34 tekens → woordgrens
+    assert.equal(name("x", { kort: "*Plug_Wave*\n2.0" }), "PlugWave 2.0");
+    for (const t of ["ActionView 4K Action Camera met 170° Groothoek", "Superlangeproductnaamzonderspatiesdienietpast"]) assert.ok(name(t).length <= 30);
+    // Zonder productgegevens: de titel van de regel.
+    const { product, ...bare } = line(PLUGWAVE, 10, { kort: "PlugWave" });
+    assert.equal(R.shortProductName(bare), "PlugWave 2.0");
+  });
+
+  test("v3 goedgekeurd + foto → payload naar Meta: foto bovenaan, voornaam + korte naam + korting, knop + afmeldknop", async () => {
+    await withWaba(async () => {
+      const db = resetWorld();
+      world.templateStatus = ALL_APPROVED;
+      const c = checkout({ firstName: "jan", lines: [line("Verzekerde verzending", 2.95), line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
+      const r = await R.runRecovery();
+      assert.equal(r.sent, 1);
+      assert.equal(world.sends.length, 1);
+      const s = world.sends[0];
+      const tok = "tok" + c.id.split("/").pop();
+      assert.deepEqual(s, {
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: "31612345678",
+        type: "template",
+        template: {
+          name: V3_KORTING,
+          language: { code: "nl" },
+          components: [
+            { type: "header", parameters: [{ type: "image", image: { link: cdn("plugwave-hoofdfoto.jpg") + "&width=800&format=pjpg" } }] },
+            { type: "body", parameters: [{ type: "text", text: "Jan" }, { type: "text", text: "PlugWave" }, { type: "text", text: "20" }] },
+            { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: `discount/20?redirect=%2F88%2Fcheckouts%2Fac%2F${tok}%2Frecover%3Fkey%3Dabc%26locale%3Dnl&utm_source=whatsapp&utm_medium=recovery&utm_campaign=herinnering1` }] },
+            { type: "button", sub_type: "quick_reply", index: "1", parameters: [{ type: "payload", payload: R.OPT_OUT_PAYLOAD }] },
+          ],
+        },
+      });
+      // Knop = www.drivemax.nl + pad, met code en UTM; de voettekst staat vast in de template (niet in het bericht).
+      const u = new URL("https://www.drivemax.nl/" + urlButton(s).parameters[0].text);
+      assert.equal(u.pathname, "/discount/20");
+      assert.equal(u.searchParams.get("redirect"), `/88/checkouts/ac/${tok}/recover?key=abc&locale=nl`);
+      assert.ok(!JSON.stringify(s).includes("WebwinkelKeur"));
+      assert.equal(db.st.rows[0].template, V3_KORTING);
+      assert.equal(db.st.rows[0].status, "sent");
+      assert.deepEqual(world.photoQueries, ["met product"]);
+    });
+  });
+
+  test("v3 zonder korting → drivemax_winkelwagen_v3 met voornaam en korte naam; lange voornaam → 'daar'", async () => {
+    await withWaba(async () => {
+      resetWorld();
+      world.templateStatus = ALL_APPROVED;
+      world.discount = null;
+      checkout({ firstName: "Wilhelminatoren", lines: [line(PLUGWAVE, 39.95)] });
+      await R.runRecovery();
+      const s = world.sends[0];
+      assert.equal(s.template.name, V3_ZONDER);
+      assert.deepEqual(bodyParams(s), ["daar", "PlugWave 2.0"]);
+      assert.ok(header(s).parameters[0].image.link.startsWith("https://cdn.shopify.com/"));
+      assert.ok(!new URL("https://www.drivemax.nl/" + urlButton(s).parameters[0].text).pathname.includes("/discount/"));
+    });
+  });
+
+  for (const [label, lines, status, expected] of [
+    ["geen geschikte foto (alleen verzekerde verzending en cadeau)", [line("Verzekerde verzending", 2.95), line("Gratis 32GB SD-kaart", 0)], ALL_APPROVED, "drivemax_winkelwagen_korting_v2"],
+    ["product zonder foto", [line(PLUGWAVE, 39.95, { noImage: true })], ALL_APPROVED, "drivemax_winkelwagen_korting_v2"],
+    ["v3 nog in beoordeling", [line(PLUGWAVE, 39.95)], { ...ALL_APPROVED, drivemax_winkelwagen_korting_v3: "PENDING" }, "drivemax_winkelwagen_korting_v2"],
+    ["v3 en v2 niet goedgekeurd", [line(PLUGWAVE, 39.95)], { drivemax_winkelwagen_korting_v3: "REJECTED" }, "drivemax_winkelwagen_korting"],
+  ]) {
+    test(`v3: ${label} → ${expected} zonder foto`, async () => {
+      await withWaba(async () => {
+        resetWorld();
+        world.templateStatus = status;
+        checkout({ firstName: "jan", lines });
+        await R.runRecovery();
+        const s = world.sends[0];
+        assert.equal(s.template.name, expected);
+        assert.equal(header(s), undefined);
+        assert.deepEqual(bodyParams(s), ["Jan", "20"]);
+        // Alleen als v3 is goedgekeurd wordt de foto opgezocht.
+        assert.equal(world.photoQueries.length, status.drivemax_winkelwagen_korting_v3 === "APPROVED" ? 1 : 0);
+      });
+    });
+  }
+
+  test("v3: productgegevens niet leesbaar (read_products ontbreekt) → foto van de regel, naam uit de titel; run gaat door", async () => {
+    await withWaba(async () => {
+      resetWorld();
+      world.templateStatus = ALL_APPROVED;
+      world.productDenied = true;
+      checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
+      const logs = await captureLogs(() => R.runRecovery());
+      const s = world.sends[0];
+      assert.equal(s.template.name, V3_KORTING);
+      assert.deepEqual(bodyParams(s), ["Jan", "PlugWave 2.0", "20"]);
+      assert.equal(header(s).parameters[0].image.link, cdn("plugwave-variant.jpg") + "&width=800&format=pjpg");
+      assert.deepEqual(world.photoQueries, ["met product", "zonder product"]);
+      assert.match(logs, /productgegevens niet leesbaar/);
+    });
+  });
+
+  for (const [code, message] of [[131053, "Media upload error"], [132012, "Parameter format does not match format in the created template"], [100, "Invalid parameter"]]) {
+    test(`v3: Meta weigert meteen (${code}) → zelfde bericht direct zonder foto (v2), één aflevering, fout zonder link/naam/nummer in de log`, async () => {
+      await withWaba(async () => {
+        const db = resetWorld();
+        world.templateStatus = ALL_APPROVED;
+        world.metaErrorFor = { [V3_KORTING]: { code, message: `${message} for https://cdn.shopify.com/s/files/x.jpg (Jan, 31612345678)` } };
+        const c = checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
+        const logs = await captureLogs(() => R.runRecovery());
+        assert.deepEqual(world.attempts, [V3_KORTING, "drivemax_winkelwagen_korting_v2"]);
+        assert.equal(world.sends.length, 1);
+        const s = world.sends[0];
+        assert.equal(s.template.name, "drivemax_winkelwagen_korting_v2");
+        assert.equal(header(s), undefined);
+        assert.deepEqual(bodyParams(s), ["Jan", "20"]);
+        const row = db.st.rows.find((x) => x.checkoutId === c.id);
+        assert.equal(row.template, "drivemax_winkelwagen_korting_v2");
+        assert.equal(row.status, "sent");
+        assert.match(logs, new RegExp(`${code}.*zelfde bericht zonder foto`));
+        assert.ok(!/cdn\.shopify|31612345678|test-meta-token|\bJan\b/.test(logs), logs);
+      });
+    });
+  }
+
+  test("v3: template gepauzeerd (132015) → terugval, en v3 even niet meer geprobeerd", async () => {
+    await withWaba(async () => {
+      resetWorld();
+      world.templateStatus = ALL_APPROVED;
+      world.metaErrorFor = { [V3_KORTING]: { code: 132015, message: "Template is paused" } };
+      checkout({ firstName: "jan", phone: "06 11111111", customerId: "gid://shopify/Customer/1" });
+      checkout({ firstName: "piet", phone: "06 22222222", customerId: "gid://shopify/Customer/2" });
+      await captureLogs(() => R.runRecovery());
+      assert.deepEqual(world.attempts, [V3_KORTING, "drivemax_winkelwagen_korting_v2", "drivemax_winkelwagen_korting_v2"]);
+      assert.equal(world.sends.length, 2);
+    });
+  });
+
+  for (const [label, setup] of [
+    ["afgemeld bij Meta (131050)", () => { world.metaErrorFor = { [V3_KORTING]: { code: 131050, message: "stopped marketing" } }; }],
+    ["limiet per klant (131049)", () => { world.metaErrorFor = { [V3_KORTING]: { code: 131049, message: "healthy ecosystem" } }; }],
+    ["onduidelijk antwoord", () => { world.metaUnclearFor = V3_KORTING; }],
+  ]) {
+    test(`v3: ${label} → geen tweede poging zonder foto`, async () => {
+      await withWaba(async () => {
+        const db = resetWorld();
+        world.templateStatus = ALL_APPROVED;
+        setup();
+        const c = checkout({ firstName: "jan" });
+        await captureLogs(() => R.runRecovery());
+        assert.deepEqual(world.attempts, [V3_KORTING]);
+        assert.equal(world.sends.length, 0);
+        const row = db.st.rows.find((x) => x.checkoutId === c.id);
+        assert.equal(row.template, V3_KORTING);
+        assert.ok(["failed", "unknown"].includes(row.status));
+        // Volgende run: niets opnieuw.
+        await captureLogs(() => R.runRecovery());
+        assert.deepEqual(world.attempts, [V3_KORTING]);
+      });
+    });
+  }
+
+  test("v3: foto kwam later niet aan (webhook 131053) → volgende run één herkansing zonder foto; daarna nooit meer", async () => {
+    await withWaba(async () => {
+      const db = resetWorld();
+      world.templateStatus = ALL_APPROVED;
+      const c = checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
+      await R.runRecovery();
+      assert.equal(world.sends[0].template.name, V3_KORTING);
+      const status = (id, code, title) => ({ entry: [{ changes: [{ value: { statuses: [{ id, status: "failed", recipient_id: "31612345678", errors: [{ code, title }] }] } }] }] });
+      await R.handleWebhook(status("wamid.TEST1", 131053, "Media upload error"));
+      assert.equal(db.st.rows[0].status, "failed");
+
+      const logs = await captureLogs(() => R.runRecovery());
+      assert.equal(world.sends.length, 2);
+      const s = world.sends[1];
+      assert.equal(s.template.name, "drivemax_winkelwagen_korting_v2");
+      assert.equal(header(s), undefined);
+      assert.deepEqual(world.photoQueries, ["met product"], "herkansing zoekt geen foto meer");
+      assert.equal(db.st.rows.length, 1);
+      assert.equal(db.st.rows[0].status, "sent");
+      assert.equal(db.st.rows[0].template, "drivemax_winkelwagen_korting_v2");
+      assert.match(db.st.rows[0].error, /^eerder met foto: 131053/);
+      assert.match(logs, /herkansing zonder foto/);
+
+      // Ook als de herkansing mislukt: geen derde bericht.
+      await R.handleWebhook(status("wamid.TEST2", 131053, "Media upload error"));
+      await R.runRecovery();
+      await R.runRecovery();
+      assert.equal(world.sends.length, 2);
+      assert.equal(db.st.rows.length, 1);
+    });
+  });
+
+  test("v3: andere fout via de webhook (131049) of een v2-bericht met mediafout → geen herkansing", async () => {
+    await withWaba(async () => {
+      resetWorld();
+      world.templateStatus = ALL_APPROVED;
+      checkout({ firstName: "jan" });
+      await R.runRecovery();
+      await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: "wamid.TEST1", status: "failed", recipient_id: "31612345678", errors: [{ code: 131049, title: "ecosystem" }] }] } }] }] });
+      await R.runRecovery();
+      assert.equal(world.sends.length, 1);
+
+      resetWorld();
+      R._resetTemplateCache();
+      world.templateStatus = { drivemax_winkelwagen_korting_v2: "APPROVED" };
+      checkout({ firstName: "jan" });
+      await R.runRecovery();
+      assert.equal(world.sends[0].template.name, "drivemax_winkelwagen_korting_v2");
+      await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: "wamid.TEST1", status: "failed", recipient_id: "31612345678", errors: [{ code: 131053, title: "Media upload error" }] }] } }] }] });
+      await R.runRecovery();
+      assert.equal(world.sends.length, 1);
+    });
+  });
+
+  test("v3: proefrun toont v3 en verstuurt niets", async () => {
+    await withWaba(async () => {
+      const db = resetWorld({ enabled: false });
+      world.templateStatus = ALL_APPROVED;
+      checkout({ firstName: "jan" });
+      const r = await R.runRecovery({ dryRun: true });
+      assert.equal(r.planned[0].template, V3_KORTING);
+      assert.equal(world.sends.length, 0);
+      assert.equal(db.st.rows.length, 0);
+    });
+  });
+
+  test("v3: alleen nagebootste adressen (Shopify, Meta-berichten en templatestatus), geen andere call", () => {
+    for (const u of world.calls) {
+      assert.ok(
+        ["https://test-shop.myshopify.com/admin/oauth/access_token", "https://test-shop.myshopify.com/admin/api/2026-10/graphql.json", "https://graph.facebook.com/v26.0/1234567890/messages"].includes(u)
+          || u.startsWith("https://graph.facebook.com/v26.0/waba-test/message_templates?name="),
+        u
+      );
+    }
   });
 }
