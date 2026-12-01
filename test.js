@@ -207,6 +207,7 @@ global.fetch = async (url, init = {}) => {
       // Productfoto (v3): regels van één checkout. Met productgegevens alleen als read_products er is.
       const withProduct = query.includes("product {");
       world.photoQueries.push(withProduct ? "met product" : "zonder product");
+      if (world.photoError) return json({ errors: [{ message: "Throttled" }] });
       if (withProduct && world.productDenied) {
         return json({ errors: [{ message: "Access denied for product field. Required access: `read_products` access scope.", extensions: { code: "ACCESS_DENIED" } }], data: { node: null } });
       }
@@ -230,6 +231,7 @@ global.fetch = async (url, init = {}) => {
     if (world.metaUnclear === "geen-id") { world.unclearSends++; return json({ messaging_product: "whatsapp" }); }
     if (world.metaError) return json({ error: world.metaError }, 400);
     world.attempts.push(body.template?.name || body.type);
+    if (world.onAttempt) await world.onAttempt(body);
     if (world.metaErrorFor?.[body.template?.name]) return json({ error: world.metaErrorFor[body.template.name] }, 400);
     if (world.metaUnclearFor && world.metaUnclearFor === body.template?.name) { world.unclearSends++; throw new TypeError("fetch failed (socket hang up)"); }
     if (body.type === "text" && world.textError) return json({ error: world.textError }, 400);
@@ -1657,9 +1659,12 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     assert.deepEqual(R.pickPhoto(lines), { url: cdn("holdify-hoofdfoto.jpg") + "&width=800&format=pjpg", name: "Holdify" });
     assert.equal(R.pickPhoto(lines.slice(0, 5)), null, "alleen verzekering, cadeaus en een product zonder foto → geen v3");
     assert.equal(R.pickPhoto([]), null);
-    // Zonder productgegevens (read_products ontbreekt): foto van de regel zelf en naam uit de titel.
+    // Alleen de hoofdfoto van het product telt: zonder productgegevens (of alleen een regel-/variantfoto) geen v3.
     const bare = lines.map(({ product, ...rest }) => rest);
-    assert.deepEqual(R.pickPhoto(bare), { url: cdn("holdify-variant.jpg") + "&width=800&format=pjpg", name: "Holdify™" });
+    assert.equal(R.pickPhoto(bare), null);
+    const videoFirst = line(PLUGWAVE, 39.95, { kort: "PlugWave" });
+    videoFirst.product.featuredMedia = {}; // hoofdmedia is een video: geen MediaImage
+    assert.equal(R.pickPhoto([videoFirst]), null);
   });
 
   test("foto-URL: alleen de Shopify-CDN, 800 px breed en altijd jpg (format=pjpg)", () => {
@@ -1768,21 +1773,25 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     });
   }
 
-  test("v3: productgegevens niet leesbaar (read_products ontbreekt) → foto van de regel, naam uit de titel; run gaat door", async () => {
-    await withWaba(async () => {
-      resetWorld();
-      world.templateStatus = ALL_APPROVED;
-      world.productDenied = true;
-      checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
-      const logs = await captureLogs(() => R.runRecovery());
-      const s = world.sends[0];
-      assert.equal(s.template.name, V3_KORTING);
-      assert.deepEqual(bodyParams(s), ["Jan", "PlugWave 2.0", "20"]);
-      assert.equal(header(s).parameters[0].image.link, cdn("plugwave-variant.jpg") + "&width=800&format=pjpg");
-      assert.deepEqual(world.photoQueries, ["met product", "zonder product"]);
-      assert.match(logs, /productgegevens niet leesbaar/);
+  for (const [label, setup] of [
+    ["productgegevens niet leesbaar (read_products ontbreekt)", () => { world.productDenied = true; }],
+    ["Shopify geeft een fout bij de fotoquery", () => { world.photoError = true; }],
+  ]) {
+    test(`v3: ${label} → geen v3 maar v2, run gaat door, één melding per uur in de log`, async () => {
+      await withWaba(async () => {
+        resetWorld();
+        world.templateStatus = ALL_APPROVED;
+        setup();
+        checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })], phone: "06 11111111", customerId: "gid://shopify/Customer/1" });
+        checkout({ firstName: "piet", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })], phone: "06 22222222", customerId: "gid://shopify/Customer/2" });
+        const logs = await captureLogs(() => R.runRecovery());
+        assert.deepEqual(world.sends.map((x) => x.template.name), ["drivemax_winkelwagen_korting_v2", "drivemax_winkelwagen_korting_v2"]);
+        assert.ok(world.sends.every((x) => header(x) === undefined));
+        assert.deepEqual(world.photoQueries, ["met product", "met product"]);
+        assert.equal((logs.match(/productfoto niet op te halen/g) || []).length, 1);
+      });
     });
-  });
+  }
 
   for (const [code, message] of [[131053, "Media upload error"], [132012, "Parameter format does not match format in the created template"], [100, "Invalid parameter"]]) {
     test(`v3: Meta weigert meteen (${code}) → zelfde bericht direct zonder foto (v2), één aflevering, fout zonder link/naam/nummer in de log`, async () => {
@@ -1806,6 +1815,39 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       });
     });
   }
+
+  for (const [label, setup, skipped] of [
+    ["hoofdschakelaar uit", (db) => { world.onAttempt = (b) => { if (b.template?.name === V3_KORTING) db.st.settings = mergeSettings({ ...db.st.settings, enabled: false }); }; }],
+    ["klant net afgemeld", (db) => { world.onAttempt = (b) => { if (b.template?.name === V3_KORTING) db.st.optOuts.set("31612345678", "tekst"); }; }],
+  ]) {
+    test(`v3 geweigerd en vlak daarna ${label} → geen tweede poging zonder foto`, async () => {
+      await withWaba(async () => {
+        const db = resetWorld();
+        world.templateStatus = ALL_APPROVED;
+        world.metaErrorFor = { [V3_KORTING]: { code: 131053, message: "Media upload error" } };
+        setup(db);
+        const c = checkout({ firstName: "jan" });
+        const r = await captureLogs(() => R.runRecovery());
+        assert.deepEqual(world.attempts, [V3_KORTING]);
+        assert.equal(world.sends.length, 0);
+        const row = db.st.rows.find((x) => x.checkoutId === c.id);
+        assert.equal(row.status, "failed");
+        assert.equal(row.template, V3_KORTING);
+        assert.match(r, /geen tweede poging/);
+      });
+    });
+  }
+
+  test("webhook: foutmelding van Meta wordt opgeschoond opgeslagen (geen link, nummer of token), code blijft vooraan", async () => {
+    const db = resetWorld();
+    checkout({ firstName: "jan" });
+    await R.runRecovery();
+    await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: "wamid.TEST1", status: "failed", recipient_id: "31612345678",
+      errors: [{ code: 131053, title: "Media upload error: https://cdn.shopify.com/s/files/x.jpg?v=1 for 31612345678 test-meta-token" }] }] } }] }] });
+    const err = db.st.rows[0].error;
+    assert.match(err, /^131053: Media upload error/);
+    assert.ok(!/cdn\.shopify|31612345678|test-meta-token/.test(err), err);
+  });
 
   test("v3: template gepauzeerd (132015) → terugval, en v3 even niet meer geprobeerd", async () => {
     await withWaba(async () => {

@@ -292,10 +292,10 @@ const FREE_GIFT_TAG = "dm-cadeau";
 const PHOTO_WIDTH = 800; // genoeg voor WhatsApp, ±60 kB (max is 5 MB)
 const SHORT_NAME_MAX = 30;
 
-// Losse query per checkout (niet in de grote checkout-query): productgegevens vragen het recht
-// read_products. Ontbreekt dat, dan faalt alleen deze query en niet de hele run.
-const checkoutLinesQuery = (withProduct) => `
-  query ${withProduct ? "CheckoutProducts" : "CheckoutLines"}($id: ID!) {
+// Losse query per checkout (niet in de grote checkout-query): productgegevens vragen het Shopify-recht
+// read_products. Ontbreekt dat, dan faalt alleen deze query (dan geen v3, maar v2/v1) en niet de hele run.
+const CHECKOUT_PRODUCTS_QUERY = `
+  query CheckoutProducts($id: ID!) {
     node(id: $id) {
       ... on AbandonedCheckout {
         lineItems(first: 50) {
@@ -303,14 +303,13 @@ const checkoutLinesQuery = (withProduct) => `
             title
             originalTotalPriceSet { shopMoney { amount } }
             discountedTotalPriceSet { shopMoney { amount } }
-            image { url }
-            ${withProduct ? `product {
+            product {
               title
               tags
               korteNaam: metafield(namespace: "dmx", key: "korte_naam") { value }
               dmxTitel: metafield(namespace: "dmx", key: "titel") { value }
               featuredMedia { ... on MediaImage { image { url } } }
-            }` : ""}
+            }
           }
         }
       }
@@ -379,8 +378,8 @@ function pickPhoto(lines) {
     .sort((a, b) => amountOf(b.discountedTotalPriceSet) - amountOf(a.discountedTotalPriceSet)
       || amountOf(b.originalTotalPriceSet) - amountOf(a.originalTotalPriceSet));
   for (const li of ranked) {
-    // Hoofdfoto (featured image) van het product; zonder productgegevens de foto van de regel zelf.
-    const url = photoUrl(li.product?.featuredMedia?.image?.url || li.image?.url);
+    // Alleen de hoofdfoto (featured image) van het product; geen variant- of regelfoto.
+    const url = photoUrl(li.product?.featuredMedia?.image?.url);
     const name = shortProductName(li);
     if (url && name) return { url, name };
   }
@@ -390,23 +389,18 @@ function pickPhoto(lines) {
 // Hooguit eens per uur in de log dat productgegevens niet leesbaar zijn (bv. read_products ontbreekt).
 let productNoteAt = 0;
 
+// Foto en naam voor v3, of null (dan v2/v1). Een fout hier stopt nooit het bericht zelf.
 async function checkoutPhoto(c) {
-  let data;
   try {
-    data = await shopifyGraphQL(checkoutLinesQuery(true), { id: c.id });
+    const data = await shopifyGraphQL(CHECKOUT_PRODUCTS_QUERY, { id: c.id });
+    return pickPhoto(data?.node?.lineItems?.nodes);
   } catch (e) {
     if (Date.now() - productNoteAt > 3600000) {
       productNoteAt = Date.now();
-      console.error(`  ! productgegevens niet leesbaar, foto van de winkelwagenregel en naam uit de titel (${scrubLog(e.message, 160)})`);
+      console.error(`  ! productfoto niet op te halen, bericht zonder foto (heeft de Shopify-app read_products?): ${scrubLog(e.message, 160)}`);
     }
-    try {
-      data = await shopifyGraphQL(checkoutLinesQuery(false), { id: c.id });
-    } catch (e2) {
-      console.error(`  ! geen productfoto voor ${c.name}: ${scrubLog(e2.message, 160)}`);
-      return null;
-    }
+    return null;
   }
-  return pickPhoto(data?.node?.lineItems?.nodes);
 }
 
 
@@ -867,7 +861,10 @@ async function handleWebhook(body) {
         if (st.status !== "failed") continue;
         const err = (st.errors || [])[0] || {};
         failed++;
-        if (st.id) await db.markFailedByWaId(st.id, `${err.code || "?"}: ${err.title || err.message || "mislukt"}`);
+        // Opgeschoond opslaan: geen links, nummers of geheimen (de code blijft vooraan, voor de v3-herkansing).
+        const code = /^\d+$/.test(String(err.code ?? "")) ? Number(err.code) : "?";
+        const what = String(err.title || err.message || "mislukt").replace(/https?:\/\/\S+/g, "[link]");
+        if (st.id) await db.markFailedByWaId(st.id, scrubLog(`${code}: ${what}`, 300));
         const to = String(st.recipient_id || "").replace(/\D/g, "");
         if (Number(err.code) === META_MARKETING_STOPPED && to) {
           await db.addOptOut(to, maskPhone(to), "whatsapp-instelling");
@@ -1194,6 +1191,18 @@ async function doRun({ dryRun = false } = {}) {
       if (msg.kind === "v3" && !res.ok && !res.unclear && V3_FALLBACK_CODES.has(Number(res.error.code))) {
         console.error(`  ! ${msg.template} → ${maskPhone(phone)} geweigerd (${metaErr()}); zelfde bericht zonder foto (${c.name})`);
         if (TEMPLATE_GONE_CODES.has(Number(res.error.code))) markTemplateUnusable(msg.template, metaLang);
+        // Vlak vóór de tweede poging opnieuw controleren: instellingen veranderd of klant net afgemeld,
+        // dan niet. v3 is zeker niet afgeleverd en blijft als mislukt staan.
+        const again = await db.getSettings();
+        let whyNot = JSON.stringify(mergeSettings(again)) !== fingerprint ? "stopped" : settingsBlock(again, country, phone, false);
+        if (!whyNot && (await db.isOptedOut(phone))) whyNot = "optOut";
+        if (whyNot) {
+          await db.markFailed(c.id, r.n, metaErr());
+          out.failed++;
+          console.error(`  ✗ ${msg.template} → ${maskPhone(phone)}: geen tweede poging (${whyNot === "stopped" ? "instellingen veranderd" : "afgemeld"})`);
+          if (whyNot === "stopped") break checkoutLoop;
+          continue;
+        }
         msg = messageFor(fallbackKind);
         await db.updateClaimTemplate(c.id, r.n, msg.template);
         ({ res, buttonParam } = await sendMsg(msg));
