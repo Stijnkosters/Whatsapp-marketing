@@ -2,7 +2,7 @@
  * Eenmalige Meta-instellingen bij het opstarten (idempotent, veilig om te herhalen):
  * 1) het WhatsApp-nummer (META_PHONE_ID) registreren voor de Cloud API, als META_REGISTER_PIN gezet is
  *    en het nummer nog niet verbonden is;
- * 2) de winkelwagen-templates (v1, v2, v3, v4) aanmaken op het WhatsApp-account (META_WABA_ID) als ze daar
+ * 2) de winkelwagen-templates (v1, v2, v3, v5) aanmaken op het WhatsApp-account (META_WABA_ID) als ze daar
  *    nog niet bestaan. Bestaande templates worden nooit gewijzigd of verwijderd. Voor v3 (foto bovenaan)
  *    wordt eerst een voorbeeldfoto geüpload (Resumable Upload API op de Meta-app).
  * Het token (META_TOKEN) blijft in Railway; er komt geen token of pincode in de log.
@@ -11,8 +11,8 @@
 // v3: voettekst (Stijn 1 dec: zonder WebwinkelKeur) en de voorbeeldfoto voor Meta (hoofdfoto PlugWave,
 // 800 px breed en altijd jpg via de Shopify-CDN).
 const V3_FOOTER = "drivemax.nl · Gratis verzending · 30 dagen bedenktijd";
-// v4 (Stijn 1 dec): drivemax.nl staat al onder de foto, dus de voettekst zonder; past dan op één regel.
-const V4_FOOTER = "Gratis verzending · 30 dagen bedenktijd";
+// v5 (Stijn 1 dec): drivemax.nl staat al onder de foto, dus de voettekst zonder; past dan op één regel.
+const V5_FOOTER = "Gratis verzending · 30 dagen bedenktijd";
 const V3_EXAMPLE_IMAGE =
   "https://cdn.shopify.com/s/files/1/0942/5787/3235/files/plugwave-galerij-01-hoofdfoto.jpg?v=1794320861&width=800&format=pjpg";
 // Meta-app "Drivemax Recovery" (waar META_TOKEN bij hoort); nodig om de voorbeeldfoto te uploaden.
@@ -170,11 +170,14 @@ const TEMPLATES = [
       },
     ],
   },
-  // v4 (1 dec, Stijn): zelfde opbouw als v3, maar kortere tekst zodat WhatsApp hem onder de foto niet
-  // afkapt met "Meer informatie", en de voettekst zonder drivemax.nl. De app gebruikt v4 zodra Meta hem
+  // (v4 is op 1 dec ingediend maar nooit gebruikt: Stijn wilde nog vóór de goedkeuring "via de knop … direct"
+  // erin, zodat klanten snappen dat de korting via de knop gaat; "direct" i.p.v. "automatisch" zodat ook
+  // GuardianView Pro met een lange voornaam binnen 3 regels blijft (gemeten 1 dec). v4 blijft ongebruikt bij Meta staan.)
+  // v5 (1 dec, Stijn): zelfde opbouw als v3, maar kortere tekst zodat WhatsApp hem onder de foto niet
+  // afkapt met "Meer informatie", en de voettekst zonder drivemax.nl. De app gebruikt v5 zodra Meta hem
   // goedkeurde; tot dan v3 (en anders v2/v1).
   {
-    name: "drivemax_winkelwagen_korting_v4",
+    name: "drivemax_winkelwagen_korting_v5",
     language: "nl",
     category: "MARKETING",
     exampleImageUrl: V3_EXAMPLE_IMAGE,
@@ -182,10 +185,10 @@ const TEMPLATES = [
       { type: "HEADER", format: "IMAGE" },
       {
         type: "BODY",
-        text: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Rond je bestelling af met *{{3}}% korting*.",
+        text: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Via de knop krijg je direct *{{3}}% korting*.",
         example: { body_text: [["Jan", "PlugWave", "20"]] },
       },
-      { type: "FOOTER", text: V4_FOOTER },
+      { type: "FOOTER", text: V5_FOOTER },
       {
         type: "BUTTONS",
         buttons: [
@@ -201,7 +204,7 @@ const TEMPLATES = [
     ],
   },
   {
-    name: "drivemax_winkelwagen_v4",
+    name: "drivemax_winkelwagen_v5",
     language: "nl",
     category: "MARKETING",
     exampleImageUrl: V3_EXAMPLE_IMAGE,
@@ -209,10 +212,10 @@ const TEMPLATES = [
       { type: "HEADER", format: "IMAGE" },
       {
         type: "BODY",
-        text: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Rond je bestelling af via de knop hieronder.",
+        text: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Rond je bestelling af via de knop.",
         example: { body_text: [["Jan", "PlugWave"]] },
       },
-      { type: "FOOTER", text: V4_FOOTER },
+      { type: "FOOTER", text: V5_FOOTER },
       {
         type: "BUTTONS",
         buttons: [
@@ -402,4 +405,4 @@ async function ensureTemplates(env = process.env, fetchFn = fetch, log = console
   return out;
 }
 
-module.exports = { registerNumber, ensureTemplates, scrub, metaBody, TEMPLATES, V3_FOOTER, V4_FOOTER, V3_EXAMPLE_IMAGE };
+module.exports = { registerNumber, ensureTemplates, scrub, metaBody, TEMPLATES, V3_FOOTER, V5_FOOTER, V3_EXAMPLE_IMAGE };

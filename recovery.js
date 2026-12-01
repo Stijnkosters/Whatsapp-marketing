@@ -61,9 +61,9 @@ function cfg() {
     // Met productfoto en korte productnaam (1 dec). Alleen in gebruik als Meta ze goedkeurde én er een foto is.
     templateWithV3: e.TEMPLATE_KORTING_V3 || "drivemax_winkelwagen_korting_v3",
     templateWithoutV3: e.TEMPLATE_ZONDER_V3 || "drivemax_winkelwagen_v3",
-    // v4 (1 dec): als v3, met kortere tekst en voettekst. Gaat voor v3 zodra Meta hem goedkeurde.
-    templateWithV4: e.TEMPLATE_KORTING_V4 || "drivemax_winkelwagen_korting_v4",
-    templateWithoutV4: e.TEMPLATE_ZONDER_V4 || "drivemax_winkelwagen_v4",
+    // v5 (1 dec): als v3, met kortere tekst en voettekst. Gaat voor v3 zodra Meta hem goedkeurde.
+    templateWithV5: e.TEMPLATE_KORTING_V5 || "drivemax_winkelwagen_korting_v5",
+    templateWithoutV5: e.TEMPLATE_ZONDER_V5 || "drivemax_winkelwagen_v5",
     metaWabaId: e.META_WABA_ID || "",
     // Basis van de v2/v3-knop: moet gelijk zijn aan de basis-URL in de v2/v3-templates (setup-meta.js).
     shopLinkBase: (e.SHOP_LINK_BASE || "https://www.drivemax.nl").replace(/\/+$/, ""),
@@ -359,7 +359,7 @@ function cutName(t, max = SHORT_NAME_MAX) {
 
 /**
  * Korte productnaam: eerst de metafield dmx.korte_naam, dan dmx.titel, anders de producttitel tot de
- * eerste " – ", " | " of "(" (ook " — " en " - "). Altijd hooguit ±30 tekens.
+ * eerste " – ", " | " of "(" (ook " — " en " - ") en vóór " voor "/" met "/" für ". Altijd hooguit ±30 tekens.
  * "PlugWave 2.0 – Draadloze Apple CarPlay ..." → "PlugWave 2.0".
  */
 function shortProductName(li) {
@@ -368,7 +368,11 @@ function shortProductName(li) {
   if (meta) return cutName(meta);
   const title = cleanName(p.title || li.title);
   const base = title.split(/\s[–—|-]\s|\(/)[0].trim();
-  return cutName(base || title);
+  // Accessoires zonder korte naam: afkappen vóór " voor ", " met " of " für ", zodat de tekst onder de foto
+  // binnen 3 regels blijft ("Hardwire Kit voor Dashcam" → "Hardwire Kit", "128GB MicroSD voor Dashcams" →
+  // "128GB MicroSD"). Alleen als er dan nog iets over blijft.
+  const head = base.split(/\s(?:voor|met|für|for|with)\s/i)[0].trim();
+  return cutName(head || base || title);
 }
 
 /**
@@ -1094,7 +1098,7 @@ async function doRun({ dryRun = false } = {}) {
 
     // v3-templates (met foto): een checkout waarvan Meta later meldde dat de foto niet te laden was,
     // krijgt één herkansing zonder foto.
-    const photoTemplates = [c0.templateWithV3, c0.templateWithoutV3, c0.templateWithV4, c0.templateWithoutV4];
+    const photoTemplates = [c0.templateWithV3, c0.templateWithoutV3, c0.templateWithV5, c0.templateWithoutV5];
     for (const r of due) {
       let photoRetry = false;
       if (await db.hasSent(c.id, r.n)) {
@@ -1139,9 +1143,9 @@ async function doRun({ dryRun = false } = {}) {
       const fullFirstName = firstNameOf(c, nameFallback);
       // v2 en v3 moeten kort blijven: een heel lange voornaam wordt de gewone begroeting.
       const shortFirstName = fullFirstName.length > V2_MAX_NAME ? nameFallback : fullFirstName;
-      // Fototemplate: v4 (kortere tekst) zodra Meta die goedkeurde, anders v3. Beide gaan als "v3" (met foto).
-      const v4Name = discount ? c0.templateWithV4 : c0.templateWithoutV4;
-      const v3Name = !photoRetry && (await isTemplateApproved(v4Name, metaLang)) ? v4Name : discount ? c0.templateWithV3 : c0.templateWithoutV3;
+      // Fototemplate: v5 (kortere tekst) zodra Meta die goedkeurde, anders v3. Beide gaan als "v3" (met foto).
+      const v5Name = discount ? c0.templateWithV5 : c0.templateWithoutV5;
+      const v3Name = !photoRetry && (await isTemplateApproved(v5Name, metaLang)) ? v5Name : discount ? c0.templateWithV3 : c0.templateWithoutV3;
       const v2Name = discount ? c0.templateWithV2 : c0.templateWithoutV2;
       // v3 (productfoto + korte naam) alleen als Meta hem goedkeurde én er een geschikte foto is; bij de
       // herkansing na een mislukte foto nooit. Anders v2 als die is goedgekeurd, anders v1.

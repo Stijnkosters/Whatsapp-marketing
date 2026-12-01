@@ -1322,7 +1322,7 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     const posts = calls.filter((c) => c.method === "POST");
     assert.equal(posts.length, 3);
     assert.equal(posts[0].body.name, "drivemax_winkelwagen");
-    assert.equal(TEMPLATES.length, 8); // v1, v2, v3 en v4 (v3/v4 hier niet op te vragen → mislukt, volgende start opnieuw)
+    assert.equal(TEMPLATES.length, 8); // v1, v2, v3 en v5 (v3/v5 hier niet op te vragen → mislukt, volgende start opnieuw)
   });
 }
 
@@ -1513,15 +1513,15 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
 
 // ---------- v3: productfoto bovenaan en korte productnaam (1 dec) ----------
 {
-  const { TEMPLATES, ensureTemplates, metaBody, V3_FOOTER, V4_FOOTER, V3_EXAMPLE_IMAGE } = require("./setup-meta");
+  const { TEMPLATES, ensureTemplates, metaBody, V3_FOOTER, V5_FOOTER, V3_EXAMPLE_IMAGE } = require("./setup-meta");
   const v3 = TEMPLATES.filter((t) => t.name.endsWith("_v3"));
-  const v4 = TEMPLATES.filter((t) => t.name.endsWith("_v4"));
+  const v5 = TEMPLATES.filter((t) => t.name.endsWith("_v5"));
   const FOOTER = "drivemax.nl · Gratis verzending · 30 dagen bedenktijd";
-  const FOOTER4 = "Gratis verzending · 30 dagen bedenktijd";
+  const FOOTER5 = "Gratis verzending · 30 dagen bedenktijd";
   const V3_KORTING = "drivemax_winkelwagen_korting_v3";
   const V3_ZONDER = "drivemax_winkelwagen_v3";
-  const V4_KORTING = "drivemax_winkelwagen_korting_v4";
-  const V4_ZONDER = "drivemax_winkelwagen_v4";
+  const V5_KORTING = "drivemax_winkelwagen_korting_v5";
+  const V5_ZONDER = "drivemax_winkelwagen_v5";
   const ALL_APPROVED = {
     drivemax_winkelwagen_korting_v3: "APPROVED", drivemax_winkelwagen_v3: "APPROVED",
     drivemax_winkelwagen_korting_v2: "APPROVED", drivemax_winkelwagen_v2: "APPROVED",
@@ -1578,15 +1578,15 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     assert.deepEqual(metaBody(v2, null), v2);
   });
 
-  test("v4-templates: kortere tekst (past onder de foto zonder 'Meer informatie'), voettekst zonder drivemax.nl, verder gelijk aan v3", () => {
-    assert.deepEqual(v4.map((t) => t.name), [V4_KORTING, V4_ZONDER]);
-    assert.equal(V4_FOOTER, FOOTER4);
+  test("v5-templates: kortere tekst (past onder de foto zonder 'Meer informatie'), voettekst zonder drivemax.nl, verder gelijk aan v3", () => {
+    assert.deepEqual(v5.map((t) => t.name), [V5_KORTING, V5_ZONDER]);
+    assert.equal(V5_FOOTER, FOOTER5);
     const bodies = {
-      [V4_KORTING]: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Rond je bestelling af met *{{3}}% korting*.",
-      [V4_ZONDER]: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Rond je bestelling af via de knop hieronder.",
+      [V5_KORTING]: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Via de knop krijg je direct *{{3}}% korting*.",
+      [V5_ZONDER]: "Hoi {{1}}, je *{{2}}* staat nog in je winkelwagen. Rond je bestelling af via de knop.",
     };
-    for (const t of v4) {
-      const t3 = TEMPLATES.find((x) => x.name === t.name.replace(/_v4$/, "_v3"));
+    for (const t of v5) {
+      const t3 = TEMPLATES.find((x) => x.name === t.name.replace(/_v5$/, "_v3"));
       const body = t.components.find((c) => c.type === "BODY");
       assert.equal(body.text, bodies[t.name]);
       // Zelfde variabelen en voorbeelden als v3, dus dezelfde parameters vanuit de app.
@@ -1596,8 +1596,8 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       // (Stijns scherm 1 dec: "Hoi Stijn, je PlugWave ligt nog in je" = één regel).
       const shown = body.text.replace(/\*/g, "").replace("{{1}}", "Alexandertje").replace("{{2}}", "Navion One X").replace("{{3}}", "20");
       assert.ok(shown.length <= 3 * 38, `${t.name}: ${shown.length} tekens`);
-      assert.equal(t.components.find((c) => c.type === "FOOTER").text, FOOTER4);
-      assert.ok(FOOTER4.length < 40);
+      assert.equal(t.components.find((c) => c.type === "FOOTER").text, FOOTER5);
+      assert.ok(FOOTER5.length < 40);
       for (const k of ["category", "language", "exampleImageUrl"]) assert.equal(t[k], t3[k]);
       assert.deepEqual(t.components[0], t3.components[0]);
       assert.deepEqual(t.components.find((c) => c.type === "BUTTONS"), t3.components.find((c) => c.type === "BUTTONS"));
@@ -1605,12 +1605,12 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
   });
 
   for (const [label, status, discount, expected] of [
-    ["v4 goedgekeurd, met korting → v4 met foto", { ...ALL_APPROVED, [V4_KORTING]: "APPROVED" }, true, V4_KORTING],
-    ["v4 goedgekeurd, zonder korting → v4 met foto", { ...ALL_APPROVED, [V4_ZONDER]: "APPROVED" }, false, V4_ZONDER],
-    ["v4 nog in beoordeling → v3 met foto", { ...ALL_APPROVED, [V4_KORTING]: "PENDING", [V4_ZONDER]: "PENDING" }, true, V3_KORTING],
-    ["v4 afgekeurd → v3 met foto", { ...ALL_APPROVED, [V4_KORTING]: "REJECTED" }, true, V3_KORTING],
+    ["v5 goedgekeurd, met korting → v5 met foto", { ...ALL_APPROVED, [V5_KORTING]: "APPROVED" }, true, V5_KORTING],
+    ["v5 goedgekeurd, zonder korting → v5 met foto", { ...ALL_APPROVED, [V5_ZONDER]: "APPROVED" }, false, V5_ZONDER],
+    ["v5 nog in beoordeling → v3 met foto", { ...ALL_APPROVED, [V5_KORTING]: "PENDING", [V5_ZONDER]: "PENDING" }, true, V3_KORTING],
+    ["v5 afgekeurd → v3 met foto", { ...ALL_APPROVED, [V5_KORTING]: "REJECTED" }, true, V3_KORTING],
   ]) {
-    test(`v4: ${label}`, async () => {
+    test(`v5: ${label}`, async () => {
       await withWaba(async () => {
         resetWorld();
         world.templateStatus = status;
@@ -1653,7 +1653,7 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     const lines = [];
     const r = await ensureTemplates({ META_TOKEN: "tok-geheim-9", META_WABA_ID: "w" }, fn, (l) => lines.push(l));
     assert.deepEqual(r.existing, OLD);
-    assert.deepEqual(r.created, [V3_KORTING, V3_ZONDER, V4_KORTING, V4_ZONDER]);
+    assert.deepEqual(r.created, [V3_KORTING, V3_ZONDER, V5_KORTING, V5_ZONDER]);
     assert.deepEqual(r.failed, []);
     const img = calls.filter((c) => c.url === V3_EXAMPLE_IMAGE);
     assert.equal(img.length, 4); // per template één keer
@@ -1668,11 +1668,11 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     assert.equal(up.headers.file_offset, "0");
     assert.equal(up.body.length, 7);
     const posts = calls.filter((c) => c.method === "POST" && c.url.endsWith("/message_templates")).map((c) => JSON.parse(c.body));
-    assert.deepEqual(posts.map((p) => p.name), [V3_KORTING, V3_ZONDER, V4_KORTING, V4_ZONDER]);
+    assert.deepEqual(posts.map((p) => p.name), [V3_KORTING, V3_ZONDER, V5_KORTING, V5_ZONDER]);
     for (const p of posts) {
       assert.deepEqual(p.components[0], { type: "HEADER", format: "IMAGE", example: { header_handle: ["4::aWdvZWQ="] } });
       assert.ok(!("exampleImageUrl" in p));
-      assert.equal(p.components.find((c) => c.type === "FOOTER").text, p.name.endsWith("_v4") ? FOOTER4 : FOOTER);
+      assert.equal(p.components.find((c) => c.type === "FOOTER").text, p.name.endsWith("_v5") ? FOOTER5 : FOOTER);
     }
     assert.ok(!lines.join("\n").includes("tok-geheim-9"));
   });
@@ -1688,7 +1688,7 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       const { fn, calls } = uploadFetch({ existing: OLD, ...opts });
       const lines = [];
       const r = await ensureTemplates({ META_TOKEN: "tok-geheim-9", META_WABA_ID: "w" }, fn, (l) => lines.push(l));
-      assert.deepEqual(r.failed, [V3_KORTING, V3_ZONDER, V4_KORTING, V4_ZONDER], label);
+      assert.deepEqual(r.failed, [V3_KORTING, V3_ZONDER, V5_KORTING, V5_ZONDER], label);
       assert.deepEqual(r.created, [], label);
       assert.ok(!calls.some((c) => c.method === "POST" && c.url.endsWith("/message_templates")), label);
       assert.match(lines.join("\n"), /voorbeeldfoto uploaden mislukt/, label);
@@ -1742,6 +1742,15 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     assert.equal(name("Navion One - Draadloze CarPlay"), "Navion One");
     assert.equal(name("ActionView 4K Action Camera met 170° Groothoek"), "ActionView 4K Action Camera"); // 47 → afgekapt op een woord
     assert.equal(name("Superlangeproductnaamzonderspatiesdienietpast"), "Superlangeproductnaamzonderspa"); // geen spatie: hard op 30
+    // Accessoires zonder korte naam (1 dec): vóór " voor ", " met " of " für " afkappen, zodat het in 3 regels past.
+    assert.equal(name("Hardwire Kit voor Dashcam – 24/7 Parkeermodus met Spanningsbeveiliging"), "Hardwire Kit");
+    assert.equal(name("128GB MicroSD voor Dashcams"), "128GB MicroSD");
+    assert.equal(name("32GB MicroSD voor Action Camera"), "32GB MicroSD");
+    assert.equal(name("32GB MicroSD für Dashcams"), "32GB MicroSD");
+    assert.equal(name("Cadeaukaart €100 – Het Perfecte Geschenk voor Elke Gelegenheid"), "Cadeaukaart €100");
+    assert.equal(name("Voor Elkaar Set"), "Voor Elkaar Set"); // "voor" vooraan is geen scheiding
+    // De korte naam uit Shopify wordt nooit ingekort op " met "/" voor ".
+    assert.equal(name("x", { kort: "Set met Tas" }), "Set met Tas");
     assert.equal(name("x", { kort: "Fixly Precisie Schroevendraaierset" }), "Fixly Precisie"); // 34 tekens → woordgrens
     assert.equal(name("x", { kort: "*Plug_Wave*\n2.0" }), "PlugWave 2.0");
     for (const t of ["ActionView 4K Action Camera met 170° Groothoek", "Superlangeproductnaamzonderspatiesdienietpast"]) assert.ok(name(t).length <= 30);
@@ -1976,16 +1985,16 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     });
   });
 
-  // v4 volgt dezelfde terugvalpaden als v3.
-  const V4_ALL = { ...ALL_APPROVED, [V4_KORTING]: "APPROVED", [V4_ZONDER]: "APPROVED" };
-  test("v4: Meta weigert de foto meteen (131053) → zelfde bericht direct zonder foto (v2)", async () => {
+  // v5 volgt dezelfde terugvalpaden als v3.
+  const V5_ALL = { ...ALL_APPROVED, [V5_KORTING]: "APPROVED", [V5_ZONDER]: "APPROVED" };
+  test("v5: Meta weigert de foto meteen (131053) → zelfde bericht direct zonder foto (v2)", async () => {
     await withWaba(async () => {
       const db = resetWorld();
-      world.templateStatus = V4_ALL;
-      world.metaErrorFor = { [V4_KORTING]: { code: 131053, message: "Media upload error" } };
+      world.templateStatus = V5_ALL;
+      world.metaErrorFor = { [V5_KORTING]: { code: 131053, message: "Media upload error" } };
       const c = checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
       await captureLogs(() => R.runRecovery());
-      assert.deepEqual(world.attempts, [V4_KORTING, "drivemax_winkelwagen_korting_v2"]);
+      assert.deepEqual(world.attempts, [V5_KORTING, "drivemax_winkelwagen_korting_v2"]);
       assert.equal(world.sends.length, 1);
       assert.equal(header(world.sends[0]), undefined);
       const row = db.st.rows.find((x) => x.checkoutId === c.id);
@@ -1994,27 +2003,27 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     });
   });
 
-  test("v4: template gepauzeerd (132015) → terugval v2, daarna v4 even niet meer en v3 met foto", async () => {
+  test("v5: template gepauzeerd (132015) → terugval v2, daarna v5 even niet meer en v3 met foto", async () => {
     await withWaba(async () => {
       resetWorld();
-      world.templateStatus = V4_ALL;
-      world.metaErrorFor = { [V4_KORTING]: { code: 132015, message: "Template is paused" } };
+      world.templateStatus = V5_ALL;
+      world.metaErrorFor = { [V5_KORTING]: { code: 132015, message: "Template is paused" } };
       checkout({ firstName: "jan", phone: "06 11111111", customerId: "gid://shopify/Customer/1", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
       checkout({ firstName: "piet", phone: "06 22222222", customerId: "gid://shopify/Customer/2", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
       await captureLogs(() => R.runRecovery());
-      assert.deepEqual(world.attempts, [V4_KORTING, "drivemax_winkelwagen_korting_v2", V3_KORTING]);
+      assert.deepEqual(world.attempts, [V5_KORTING, "drivemax_winkelwagen_korting_v2", V3_KORTING]);
       assert.equal(world.sends.length, 2);
       assert.ok(header(world.sends[1]).parameters[0].image.link.startsWith("https://cdn.shopify.com/"));
     });
   });
 
-  test("v4: foto kwam later niet aan (webhook 131053) → volgende run één herkansing zonder foto (geen v3/v4); daarna nooit meer", async () => {
+  test("v5: foto kwam later niet aan (webhook 131053) → volgende run één herkansing zonder foto (geen v3/v5); daarna nooit meer", async () => {
     await withWaba(async () => {
       const db = resetWorld();
-      world.templateStatus = V4_ALL;
+      world.templateStatus = V5_ALL;
       checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
       await R.runRecovery();
-      assert.equal(world.sends[0].template.name, V4_KORTING);
+      assert.equal(world.sends[0].template.name, V5_KORTING);
       const status = (id, code, title) => ({ entry: [{ changes: [{ value: { statuses: [{ id, status: "failed", recipient_id: "31612345678", errors: [{ code, title }] }] } }] }] });
       await R.handleWebhook(status("wamid.TEST1", 131053, "Media upload error"));
       assert.equal(db.st.rows[0].status, "failed");
@@ -2030,23 +2039,24 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     });
   });
 
-  test("v4: alleen v4 + v1 goedgekeurd (geen v2/v3), foto geweigerd → terugval naar v1", async () => {
+  test("v5: alleen v5 + v1 goedgekeurd (geen v2/v3), foto geweigerd → terugval naar v1", async () => {
     await withWaba(async () => {
       resetWorld();
-      world.templateStatus = { [V4_KORTING]: "APPROVED" };
-      world.metaErrorFor = { [V4_KORTING]: { code: 131053, message: "Media upload error" } };
+      world.templateStatus = { [V5_KORTING]: "APPROVED" };
+      world.metaErrorFor = { [V5_KORTING]: { code: 131053, message: "Media upload error" } };
       checkout({ firstName: "jan", lines: [line(PLUGWAVE, 39.95, { kort: "PlugWave" })] });
       await captureLogs(() => R.runRecovery());
-      assert.deepEqual(world.attempts, [V4_KORTING, "drivemax_winkelwagen_korting"]);
+      assert.deepEqual(world.attempts, [V5_KORTING, "drivemax_winkelwagen_korting"]);
       assert.equal(world.sends.length, 1);
     });
   });
 
-  test("v4: de langste korte productnaam (30 tekens) blijft binnen ±3 regels met korting", () => {
-    const t = TEMPLATES.find((x) => x.name === V4_KORTING);
-    const shown = t.components.find((c) => c.type === "BODY").text.replace(/\*/g, "").replace("{{1}}", "Stijn").replace("{{2}}", "x".repeat(30)).replace("{{3}}", "20");
-    // Telling, geen weergavebewijs: de echte controle is een testbericht op de telefoon.
-    assert.ok(shown.length <= 3 * 38 + 4, `${shown.length} tekens`);
+  test("v5: langste korte naam in de winkel (GuardianView Pro, 1 dec) + lange voornaam blijft binnen ±3 regels met korting", () => {
+    const t = TEMPLATES.find((x) => x.name === V5_KORTING);
+    const shown = t.components.find((c) => c.type === "BODY").text.replace(/\*/g, "").replace("{{1}}", "Alexandertje").replace("{{2}}", "GuardianView Pro").replace("{{3}}", "20");
+    // Telling, geen weergavebewijs: de echte controle is een testbericht op de telefoon. Producten zonder korte
+    // naam krijgen de (langere) titel; die kunnen een vierde regel geven.
+    assert.ok(shown.length <= 3 * 38, `${shown.length} tekens`);
   });
 
   test("v3: andere fout via de webhook (131049) of een v2-bericht met mediafout → geen herkansing", async () => {
