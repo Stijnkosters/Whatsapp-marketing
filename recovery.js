@@ -61,6 +61,9 @@ function cfg() {
     // Met productfoto en korte productnaam (1 dec). Alleen in gebruik als Meta ze goedkeurde én er een foto is.
     templateWithV3: e.TEMPLATE_KORTING_V3 || "drivemax_winkelwagen_korting_v3",
     templateWithoutV3: e.TEMPLATE_ZONDER_V3 || "drivemax_winkelwagen_v3",
+    // v4 (1 dec): als v3, met kortere tekst en voettekst. Gaat voor v3 zodra Meta hem goedkeurde.
+    templateWithV4: e.TEMPLATE_KORTING_V4 || "drivemax_winkelwagen_korting_v4",
+    templateWithoutV4: e.TEMPLATE_ZONDER_V4 || "drivemax_winkelwagen_v4",
     metaWabaId: e.META_WABA_ID || "",
     // Basis van de v2/v3-knop: moet gelijk zijn aan de basis-URL in de v2/v3-templates (setup-meta.js).
     shopLinkBase: (e.SHOP_LINK_BASE || "https://www.drivemax.nl").replace(/\/+$/, ""),
@@ -1091,7 +1094,7 @@ async function doRun({ dryRun = false } = {}) {
 
     // v3-templates (met foto): een checkout waarvan Meta later meldde dat de foto niet te laden was,
     // krijgt één herkansing zonder foto.
-    const photoTemplates = [c0.templateWithV3, c0.templateWithoutV3];
+    const photoTemplates = [c0.templateWithV3, c0.templateWithoutV3, c0.templateWithV4, c0.templateWithoutV4];
     for (const r of due) {
       let photoRetry = false;
       if (await db.hasSent(c.id, r.n)) {
@@ -1136,7 +1139,9 @@ async function doRun({ dryRun = false } = {}) {
       const fullFirstName = firstNameOf(c, nameFallback);
       // v2 en v3 moeten kort blijven: een heel lange voornaam wordt de gewone begroeting.
       const shortFirstName = fullFirstName.length > V2_MAX_NAME ? nameFallback : fullFirstName;
-      const v3Name = discount ? c0.templateWithV3 : c0.templateWithoutV3;
+      // Fototemplate: v4 (kortere tekst) zodra Meta die goedkeurde, anders v3. Beide gaan als "v3" (met foto).
+      const v4Name = discount ? c0.templateWithV4 : c0.templateWithoutV4;
+      const v3Name = !photoRetry && (await isTemplateApproved(v4Name, metaLang)) ? v4Name : discount ? c0.templateWithV3 : c0.templateWithoutV3;
       const v2Name = discount ? c0.templateWithV2 : c0.templateWithoutV2;
       // v3 (productfoto + korte naam) alleen als Meta hem goedkeurde én er een geschikte foto is; bij de
       // herkansing na een mislukte foto nooit. Anders v2 als die is goedgekeurd, anders v1.
