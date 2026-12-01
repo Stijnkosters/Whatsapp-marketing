@@ -559,6 +559,25 @@ async function getRecovered(code) {
 
 // ---------- WhatsApp ----------
 
+// Eigen vaste omschrijving per foutcode van een mislukt bericht (webhook). De tekst van Meta zelf
+// wordt niet bewaard: daar kan van alles in staan.
+const STATUS_ERRORS = {
+  131026: "niet afleverbaar (geen WhatsApp of oude app)",
+  131042: "betaalprobleem bij Meta",
+  131047: "buiten het 24-uursvenster",
+  131049: "Meta hield dit marketingbericht tegen",
+  131050: "klant wil geen marketing meer",
+  131052: "foto/media niet te downloaden",
+  131053: "foto/media niet te laden",
+  131056: "te veel berichten naar dit nummer",
+  130472: "test van Meta (niet afgeleverd)",
+};
+function statusErrorText(rawCode) {
+  const code = /^\d{1,9}$/.test(String(rawCode ?? "")) ? Number(rawCode) : null;
+  if (code === null) return "?: mislukt volgens Meta";
+  return `${code}: ${STATUS_ERRORS[code] || "mislukt volgens Meta"}`;
+}
+
 // Payload dat terugkomt in de webhook als de klant op de afmeldknop tikt.
 const OPT_OUT_PAYLOAD = "OPTOUT";
 // Meta: "This recipient has chosen to stop receiving marketing messages on WhatsApp from your business."
@@ -861,10 +880,9 @@ async function handleWebhook(body) {
         if (st.status !== "failed") continue;
         const err = (st.errors || [])[0] || {};
         failed++;
-        // Opgeschoond opslaan: geen links, nummers of geheimen (de code blijft vooraan, voor de v3-herkansing).
-        const code = /^\d+$/.test(String(err.code ?? "")) ? Number(err.code) : "?";
-        const what = String(err.title || err.message || "mislukt").replace(/https?:\/\/\S+/g, "[link]");
-        if (st.id) await db.markFailedByWaId(st.id, scrubLog(`${code}: ${what}`, 300));
+        // Alleen de foutcode met een eigen vaste omschrijving opslaan, nooit de tekst van Meta (die kan
+        // namen, nummers of links bevatten). De code blijft vooraan, voor de v3-herkansing.
+        if (st.id) await db.markFailedByWaId(st.id, statusErrorText(err.code));
         const to = String(st.recipient_id || "").replace(/\D/g, "");
         if (Number(err.code) === META_MARKETING_STOPPED && to) {
           await db.addOptOut(to, maskPhone(to), "whatsapp-instelling");

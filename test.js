@@ -1838,15 +1838,22 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     });
   }
 
-  test("webhook: foutmelding van Meta wordt opgeschoond opgeslagen (geen link, nummer of token), code blijft vooraan", async () => {
+  test("webhook: van een mislukt bericht alleen de foutcode met een vaste omschrijving opslaan (geen naam, e-mail, link, nummer of token)", async () => {
     const db = resetWorld();
     checkout({ firstName: "jan" });
     await R.runRecovery();
     await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: "wamid.TEST1", status: "failed", recipient_id: "31612345678",
-      errors: [{ code: 131053, title: "Media upload error: https://cdn.shopify.com/s/files/x.jpg?v=1 for 31612345678 test-meta-token" }] }] } }] }] });
+      errors: [{ code: 131053, title: "Media upload error: https://cdn.shopify.com/s/files/x.jpg?v=1 for Testpersoon Voorbeeld testpersoon@example.invalid 31612345678 test-meta-token" }] }] } }] }] });
     const err = db.st.rows[0].error;
-    assert.match(err, /^131053: Media upload error/);
-    assert.ok(!/cdn\.shopify|31612345678|test-meta-token/.test(err), err);
+    assert.equal(err, "131053: foto/media niet te laden");
+    // Onbekende code of geen code: vaste tekst, nooit de tekst van Meta.
+    for (const [code, expected] of [[999999, "999999: mislukt volgens Meta"], [undefined, "?: mislukt volgens Meta"], ["13105x", "?: mislukt volgens Meta"]]) {
+      const db2 = resetWorld();
+      checkout({ firstName: "jan" });
+      await R.runRecovery();
+      await R.handleWebhook({ entry: [{ changes: [{ value: { statuses: [{ id: "wamid.TEST1", status: "failed", errors: [{ code, title: "Testpersoon Voorbeeld", message: "testpersoon@example.invalid" }] }] } }] }] });
+      assert.equal(db2.st.rows[0].error, expected);
+    }
   });
 
   test("v3: template gepauzeerd (132015) → terugval, en v3 even niet meer geprobeerd", async () => {
@@ -1906,7 +1913,7 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       assert.equal(db.st.rows.length, 1);
       assert.equal(db.st.rows[0].status, "sent");
       assert.equal(db.st.rows[0].template, "drivemax_winkelwagen_korting_v2");
-      assert.match(db.st.rows[0].error, /^eerder met foto: 131053/);
+      assert.equal(db.st.rows[0].error, "eerder met foto: 131053: foto/media niet te laden");
       assert.match(logs, /herkansing zonder foto/);
 
       // Ook als de herkansing mislukt: geen derde bericht.
