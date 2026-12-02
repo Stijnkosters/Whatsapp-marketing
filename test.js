@@ -394,8 +394,9 @@ test("code actief → variant MET korting, percentage uit Shopify, link met code
   const link = db.st.links.find((l) => l.checkoutId === c.id);
   assert.equal(urlButton(s).parameters[0].text, link.code);
   const u = new URL(link.url);
-  assert.equal(u.origin + u.pathname, "https://drivemax.nl/discount/20");
-  assert.equal(u.searchParams.get("redirect"), "/88/checkouts/ac/tok" + c.id.split("/").pop() + "/recover?key=abc&locale=nl");
+  assert.equal(u.origin + u.pathname, "https://drivemax.nl/88/checkouts/ac/tok" + c.id.split("/").pop() + "/recover");
+  assert.equal(u.searchParams.get("key"), "abc");
+  assert.equal(u.searchParams.get("discount"), "20");
   const quick = s.template.components.find((x) => x.sub_type === "quick_reply");
   assert.equal(quick.index, "1");
   assert.equal(quick.parameters[0].payload, R.OPT_OUT_PAYLOAD);
@@ -1418,12 +1419,26 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
     }
   });
 
-  test("shopLinkSuffix: pad + query zonder voorloopslash, met UTM, redirect blijft intact", () => {
+  test("discountUrl: herstel-link met ?discount=, geen /discount/-redirect (die eindigt op de homepage)", () => {
+    const target = R.discountUrl("https://drivemax.nl/88/checkouts/ac/tok1/recover?key=abc&locale=nl", "20");
+    const t = new URL(target);
+    assert.equal(t.pathname, "/88/checkouts/ac/tok1/recover");
+    assert.equal(t.searchParams.get("key"), "abc");
+    assert.equal(t.searchParams.get("locale"), "nl");
+    assert.equal(t.searchParams.get("discount"), "20");
+    assert.ok(!target.includes("/discount/"));
+    // code met tekens die in een URL iets betekenen blijft één waarde
+    assert.equal(new URL(R.discountUrl("https://drivemax.nl/88/checkouts/ac/t/recover?key=k", "A&B=C 1")).searchParams.get("discount"), "A&B=C 1");
+  });
+
+  test("shopLinkSuffix: pad + query zonder voorloopslash, met UTM, herstel-link en korting blijven intact", () => {
     const target = R.discountUrl("https://drivemax.nl/88/checkouts/ac/tok1/recover?key=abc&locale=nl", "20");
     const suf = R.shopLinkSuffix(target, 1);
-    assert.ok(suf.startsWith("discount/20?"));
+    assert.ok(suf.startsWith("88/checkouts/ac/tok1/recover?"));
     const u = new URL("https://www.drivemax.nl/" + suf);
-    assert.equal(u.searchParams.get("redirect"), "/88/checkouts/ac/tok1/recover?key=abc&locale=nl");
+    assert.equal(u.pathname, "/88/checkouts/ac/tok1/recover");
+    assert.equal(u.searchParams.get("key"), "abc");
+    assert.equal(u.searchParams.get("discount"), "20");
     assert.equal(u.searchParams.get("utm_source"), "whatsapp");
     assert.equal(u.searchParams.get("utm_medium"), "recovery");
     assert.equal(u.searchParams.get("utm_campaign"), "herinnering1");
@@ -1446,8 +1461,9 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
       assert.equal(s.template.name, "drivemax_winkelwagen_korting_v2");
       assert.deepEqual(bodyParams(s), ["Jan", "20"]);
       const u = new URL("https://www.drivemax.nl/" + urlButton(s).parameters[0].text);
-      assert.equal(u.pathname, "/discount/20");
-      assert.equal(u.searchParams.get("redirect"), "/88/checkouts/ac/tok" + c.id.split("/").pop() + "/recover?key=abc&locale=nl");
+      assert.equal(u.pathname, "/88/checkouts/ac/tok" + c.id.split("/").pop() + "/recover");
+      assert.equal(u.searchParams.get("key"), "abc");
+      assert.equal(u.searchParams.get("discount"), "20");
       assert.equal(u.searchParams.get("utm_source"), "whatsapp");
       const quick = s.template.components.find((x) => x.sub_type === "quick_reply");
       assert.equal(quick.parameters[0].payload, R.OPT_OUT_PAYLOAD);
@@ -1806,15 +1822,16 @@ test("er ging geen enkele call naar iets anders dan de nagebootste adressen (ook
           components: [
             { type: "header", parameters: [{ type: "image", image: { link: cdn("plugwave-hoofdfoto.jpg") + "&width=800&format=pjpg" } }] },
             { type: "body", parameters: [{ type: "text", text: "Jan" }, { type: "text", text: "PlugWave" }, { type: "text", text: "20" }] },
-            { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: `discount/20?redirect=%2F88%2Fcheckouts%2Fac%2F${tok}%2Frecover%3Fkey%3Dabc%26locale%3Dnl&utm_source=whatsapp&utm_medium=recovery&utm_campaign=herinnering1` }] },
+            { type: "button", sub_type: "url", index: "0", parameters: [{ type: "text", text: `88/checkouts/ac/${tok}/recover?key=abc&locale=nl&discount=20&utm_source=whatsapp&utm_medium=recovery&utm_campaign=herinnering1` }] },
             { type: "button", sub_type: "quick_reply", index: "1", parameters: [{ type: "payload", payload: R.OPT_OUT_PAYLOAD }] },
           ],
         },
       });
       // Knop = www.drivemax.nl + pad, met code en UTM; de voettekst staat vast in de template (niet in het bericht).
       const u = new URL("https://www.drivemax.nl/" + urlButton(s).parameters[0].text);
-      assert.equal(u.pathname, "/discount/20");
-      assert.equal(u.searchParams.get("redirect"), `/88/checkouts/ac/${tok}/recover?key=abc&locale=nl`);
+      assert.equal(u.pathname, `/88/checkouts/ac/${tok}/recover`);
+      assert.equal(u.searchParams.get("key"), "abc");
+      assert.equal(u.searchParams.get("discount"), "20");
       assert.ok(!JSON.stringify(s).includes("WebwinkelKeur"));
       assert.equal(db.st.rows[0].template, V3_KORTING);
       assert.equal(db.st.rows[0].status, "sent");

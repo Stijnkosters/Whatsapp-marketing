@@ -537,10 +537,20 @@ function discountBlockedFor(info, c) {
   return null;
 }
 
-// De documentatie van Shopify: een deelbare kortingslink is /discount/CODE?redirect=/pad.
-// De code komt dan op de winkelwagen van de klant en de redirect opent zijn eigen checkout.
+// Korting op de eigen checkout van de klant: de herstel-link (abandonedCheckoutUrl) met ?discount=CODE erachter.
+// Niet via /discount/CODE?redirect=…: Shopify volgt die redirect niet naar een checkout-pad en stuurt de klant
+// dan naar de homepage (gezien 2 dec 2026 bij de herinnering van 1 dec). Met &discount= opent de checkout met
+// de producten en de code al toegepast (nagekeken in de browser op een echte herstel-link).
 function discountUrl(checkoutUrl, code) {
   const u = new URL(checkoutUrl);
+  u.searchParams.set("discount", String(code));
+  return u.toString();
+}
+
+// Productpagina met korting (alleen de testknop): /discount/CODE?redirect=/products/… werkt wél voor een
+// gewone winkelpagina (de code komt op de winkelwagen en de klant landt op het product).
+function productDiscountUrl(productUrl, code) {
+  const u = new URL(productUrl);
   return `${u.origin}/discount/${encodeURIComponent(code)}?redirect=${encodeURIComponent(u.pathname + u.search)}`;
 }
 
@@ -1581,7 +1591,7 @@ async function doTestSend({ phone, kind, pid, withDiscount, sentBy }) {
 
   // Knop: de productpagina op www.drivemax.nl (er is geen echte checkout), met de code erop als er korting is.
   const productUrl = c.shopLinkBase + product.path;
-  const targetUrl = discount ? discountUrl(productUrl, discount.code) : productUrl;
+  const targetUrl = discount ? productDiscountUrl(productUrl, discount.code) : productUrl;
   // v1 heeft een korte link (go.drivemax.nl/r/...): die wijst naar hetzelfde adres, met utm_medium=test.
   const linkUrl = `${c.shopLinkBase}/${shopLinkSuffix(targetUrl, 1, TEST_MEDIUM)}`;
 
